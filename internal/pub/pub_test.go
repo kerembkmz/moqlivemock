@@ -28,6 +28,32 @@ func TestTupleEqual(t *testing.T) {
 	}
 }
 
+// Retargeted from the fork's tupleHasPrefix onto upstream's prefixMatches
+// (identical logic, parameters reversed) when the draft-16 namespace bridge was
+// dropped in the draft-18 merge. Upstream ships no test for prefixMatches.
+func TestPrefixMatches(t *testing.T) {
+	tests := []struct {
+		name              string
+		namespace, prefix []string
+		want              bool
+	}{
+		{"empty prefix matches", []string{"cmsf", "clear"}, nil, true},
+		{"exact match", []string{"cmsf", "clear"}, []string{"cmsf", "clear"}, true},
+		{"shorter prefix matches", []string{"cmsf", "clear"}, []string{"cmsf"}, true},
+		{"different prefix", []string{"cmsf", "clear"}, []string{"moq-test"}, false},
+		{"prefix too long", []string{"cmsf"}, []string{"cmsf", "clear"}, false},
+		{"empty namespace with empty prefix", nil, nil, true},
+		{"empty namespace with non-empty prefix", nil, []string{"cmsf"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := prefixMatches(tt.prefix, tt.namespace); got != tt.want {
+				t.Errorf("prefixMatches(%v, %v) = %v, want %v", tt.prefix, tt.namespace, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestIsInteropNamespace(t *testing.T) {
 	tests := []struct {
 		name string

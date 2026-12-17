@@ -52,6 +52,14 @@ func generateSelfSignedTLSConfig() (*tls.Config, error) {
 	}
 
 	// Create certificate template with WebTransport-compatible settings
+	// One clock reading, and a span strictly under the limit. x509 stores these
+	// at second precision, so two separate time.Now() calls that straddle a
+	// second boundary yield NotAfter-NotBefore = 14d+1s, which
+	// validateCertificateForWebTransport rejects ("valid for 14 days or less")
+	// and Chrome rejects for serverCertificateHashes. Backdating a minute also
+	// absorbs small clock skew between the publisher and the browser host.
+	notBefore := time.Now().Add(-1 * time.Minute)
+
 	template := x509.Certificate{
 		SerialNumber: big.NewInt(1),
 		Subject: pkix.Name{
@@ -60,8 +68,8 @@ func generateSelfSignedTLSConfig() (*tls.Config, error) {
 		Issuer: pkix.Name{
 			CommonName: "localhost", // Explicitly set issuer = subject for self-signed
 		},
-		NotBefore:             time.Now(),
-		NotAfter:              time.Now().Add(14 * 24 * time.Hour), // 14 days max for WebTransport
+		NotBefore:             notBefore,
+		NotAfter:              notBefore.Add(14*24*time.Hour - time.Second), // 14 days max for WebTransport
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,

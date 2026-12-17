@@ -60,7 +60,9 @@ type options struct {
 	certFile         string
 	keyFile          string
 	addr             string
+	connect          string
 	asset            string
+	assetStart       string
 	qlogfile         string
 	qlogEvents       string
 	loglevel         string
@@ -90,10 +92,14 @@ func parseOptions(fs *flag.FlagSet, args []string) (*options, error) {
 	opts := options{}
 	fs.StringVar(&opts.certFile, "cert", "cert.pem", "TLS certificate file (only used for server)")
 	fs.StringVar(&opts.keyFile, "key", "key.pem", "TLS key file (only used for server)")
-	fs.StringVar(&opts.addr, "addr", "0.0.0.0:4443", "listen or connect address")
+	fs.StringVar(&opts.addr, "addr", "0.0.0.0:4443", "listen address")
+	fs.StringVar(&opts.connect, "connect", "",
+		"dial this address (host:port) instead of listening, and announce the served\nnamespaces to it. For relays that only listen and never dial out, so they cannot\npull from a publisher that only listens.")
 	fs.StringVar(&opts.nsprefix, "nsprefix", defaultNamespacePrefix,
 		"leading namespace field identifying this publisher; empty leaves the namespaces unprefixed")
 	fs.StringVar(&opts.asset, "asset", "../../assets/test10s", "Asset to serve")
+	fs.StringVar(&opts.assetStart, "assetstart", "",
+		"pin the live edge to this offset into the asset loop at start-up (e.g. \"0s\", \"2m5s\").\nEmpty (the default) leaves content position following wall-clock, so a process\nstarted at an arbitrary moment joins the loop at an arbitrary point and repeated\nruns of the same experiment measure different source frames. Presentation\ntimestamps stay live either way; only which frames are served changes.")
 	fs.StringVar(&opts.qlogfile, "qlog", defaultQlogFileName, "qlog file to write to. Use '-' for stderr")
 	fs.StringVar(&opts.qlogEvents, "qlog-events", "all",
 		fmt.Sprintf("qlog event classes to write: all, or a comma-separated subset of %s",
@@ -217,6 +223,23 @@ func runServer(opts *options) error {
 
 	slog.Info("loaded asset", "path", opts.asset, "audioSampleBatch", opts.audioSampleBatch,
 		"videoSampleBatch", opts.videoSampleBatch)
+
+	// Pin where in the loop the live edge starts, so repeated runs of an
+	// experiment replay the same source frames. Applied once, before anything
+	// is published, and only to the content lookup -- timestamps stay live.
+	if opts.assetStart != "" {
+		offset, err := time.ParseDuration(opts.assetStart)
+		if err != nil {
+			return fmt.Errorf("bad -assetstart %q: %w", opts.assetStart, err)
+		}
+		if offset < 0 {
+			return fmt.Errorf("bad -assetstart %q: must not be negative", opts.assetStart)
+		}
+		nowMS := uint64(time.Now().UnixMilli())
+		asset.SetContentStart(nowMS, uint64(offset.Milliseconds()))
+		slog.Info("pinned asset start", "offset", offset, "loopDurMS", asset.LoopDurMS,
+			"nowMS", nowMS)
+	}
 
 	// Parse subtitle languages and add tracks
 	wvttLangs := parseLanguages(opts.subsWvttLangs)
@@ -351,10 +374,13 @@ func runServer(opts *options) error {
 		Namespaces: namespaces,
 		Asset:      asset,
 		Logfh:      logfh,
+		// A dialed peer cannot ask what we serve, so tell it.
+		AnnounceNamespaces: opts.connect != "",
 	}
 
 	s := &server{
 		addr:      opts.addr,
+		connect:   opts.connect,
 		tlsConfig: tlsConfig,
 		handler:   h,
 		sidePort:  opts.sidePort,

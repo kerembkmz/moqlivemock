@@ -724,3 +724,207 @@ func checkDecryptedTracksMatchExactly(t *testing.T, drm *DRMInfo, suffix string)
 		})
 	}
 }
+
+// TestSetContentStartPinsSourceFramesNotTimestamps guards the property the
+// flag exists for: two publishers started at different wall-clock moments must
+// serve the same source frames, while each still stamps its own live time.
+//
+// Without it, content position is a function of absolute time. Consecutive
+// repetitions of a 105 s experiment start ~115 s apart in the source, which is
+// what made every repetition of a moqlab ABR sweep measure different frames.
+func TestSetContentStartPinsSourceFramesNotTimestamps(t *testing.T) {
+	load := func() *Asset {
+		a, err := LoadAsset("../assets/test10s", 1, 1)
+		if err != nil {
+			t.Fatalf("load asset: %v", err)
+		}
+		return a
+	}
+
+	const startMS = 30_000
+	early, late := load(), load()
+	// Two processes starting a long way apart in wall-clock time.
+	earlyNowMS := uint64(1_790_000_000_000)
+	lateNowMS := earlyNowMS + 115_000
+	early.SetContentStart(earlyNowMS, startMS)
+	late.SetContentStart(lateNowMS, startMS)
+
+	et := &early.AltGroups[0].Tracks[0]
+	lt := &late.AltGroups[0].Tracks[0]
+
+	sampleAt := func(ct *ContentTrack, nowMS uint64, i uint64) (uint64, uint64) {
+		nr := nowMS*uint64(ct.TimeScale)/1000/uint64(ct.SampleDur) + i
+		return ct.CalcSample(nr)
+	}
+
+	for i := uint64(0); i < 90; i++ {
+		eTime, eOrig := sampleAt(et, earlyNowMS, i)
+		lTime, lOrig := sampleAt(lt, lateNowMS, i)
+		if eOrig != lOrig {
+			t.Fatalf("sample %d: source frame differs: early=%d late=%d", i, eOrig, lOrig)
+		}
+		if eTime == lTime {
+			t.Fatalf("sample %d: presentation time should still be live, both %d", i, eTime)
+		}
+	}
+}
+
+// TestSetContentStartUnsetKeepsWallclockBehaviour is the compatibility half:
+// an offset of zero is never installed unless asked for, so an unpinned asset
+// behaves exactly as before.
+func TestSetContentStartUnsetKeepsWallclockBehaviour(t *testing.T) {
+	a, err := LoadAsset("../assets/test10s", 1, 1)
+	if err != nil {
+		t.Fatalf("load asset: %v", err)
+	}
+	ct := &a.AltGroups[0].Tracks[0]
+	if ct.ContentSampleOffset != 0 {
+		t.Fatalf("expected no offset by default, got %d", ct.ContentSampleOffset)
+	}
+	for _, nr := range []uint64{0, 1, 999, 1_790_000_000} {
+		startTime, origNr := ct.CalcSample(nr)
+		if startTime != nr*uint64(ct.SampleDur) {
+			t.Fatalf("nr %d: presentation time changed", nr)
+		}
+		_ = origNr
+	}
+}
+
+// TestSetContentStartPackagesIdentically is the property the group quantization
+// exists for: two publishers started at ARBITRARY sub-second phases must build
+// each MoQ group from the same source frames, so the keyframe lands at the same
+// object position in both.
+//
+// Pinning the live edge to an exact millisecond is not enough. Group boundaries
+// fall on whole wall-clock seconds, so a shift that is not a whole number of
+// groups rotates the frames inside each group. Measured across six otherwise
+// identical fixed-quality runs before this was quantized, the keyframe sat at
+// object 11, 26, 20, 0, 24 and 12 -- same frames, six different packagings.
+func TestSetContentStartPackagesIdentically(t *testing.T) {
+	load := func() *Asset {
+		a, err := LoadAsset("../assets/test10s", 1, 1)
+		if err != nil {
+			t.Fatalf("load asset: %v", err)
+		}
+		return a
+	}
+
+	const startMS = 30_000
+	// Deliberately awkward sub-second phases, including ones that would round
+	// in opposite directions.
+	phases := []uint64{0, 137, 499, 500, 501, 863, 999}
+	var want []uint64
+
+	for _, phase := range phases {
+		a := load()
+		nowMS := uint64(1_790_000_000_000) + phase
+		a.SetContentStart(nowMS, startMS)
+		ct := &a.AltGroups[0].Tracks[0]
+
+		// The source frames the group containing nowMS is built from.
+		groupNr := CurrMoQGroupNr(ct, nowMS, MoqGroupDurMS)
+		startNr, endNr := calcMoQGroup(ct, groupNr, MoqGroupDurMS)
+		got := make([]uint64, 0, endNr-startNr)
+		for nr := startNr; nr < endNr; nr++ {
+			_, origNr := ct.CalcSample(nr)
+			got = append(got, origNr)
+		}
+		if want == nil {
+			want = got
+			// A group must start on a source-group boundary, not mid-GOP.
+			if got[0]%uint64(len(got)) != 0 {
+				t.Fatalf("group does not start on a source-group boundary: first source frame %d of %d per group", got[0], len(got))
+			}
+			continue
+		}
+		if len(got) != len(want) {
+			t.Fatalf("phase %d: group length %d, want %d", phase, len(got), len(want))
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("phase %d: object %d is source frame %d, want %d (packaging differs)", phase, i, got[i], want[i])
+			}
+		}
+	}
+}
+
+// TestGroupsAreWholeGopsStartingOnAKeyframe is the MoQ structural invariant:
+// one group is one GOP, its first object is the keyframe, and every later
+// object is one frame of that GOP.
+//
+// It is worth asserting because nothing in the grouping path enforces it
+// directly -- groups are sliced by time (`CurrMoQGroupNr` is
+// `nowMS / MoqGroupDurMS`) and the arithmetic never looks at where keyframes
+// are. The invariant holds only because the GOP divides the group duration,
+// which validateGroupAlignment now requires at load.
+//
+// Checked at several sub-second start phases, because the content offset is
+// what previously broke the alignment: a shift that was not a whole number of
+// groups rotated the frames inside each group and moved the keyframe off
+// object 0.
+func TestGroupsAreWholeGopsStartingOnAKeyframe(t *testing.T) {
+	a, err := LoadAsset("../assets/test10s", 1, 1)
+	if err != nil {
+		t.Fatalf("load asset: %v", err)
+	}
+	var ct *ContentTrack
+	for i := range a.AltGroups {
+		for j := range a.AltGroups[i].Tracks {
+			if c := &a.AltGroups[i].Tracks[j]; c.ContentType == "video" && c.GopLength > 0 {
+				ct = c
+				break
+			}
+		}
+	}
+	if ct == nil {
+		t.Skip("no video track with a GOP")
+	}
+
+	for _, phase := range []uint64{0, 137, 499, 500, 501, 863, 999} {
+		nowMS := uint64(1_790_000_000_000) + phase
+		a.SetContentStart(nowMS, 0)
+		g0 := CurrMoQGroupNr(ct, nowMS, MoqGroupDurMS)
+		for g := g0; g < g0+25; g++ {
+			startNr, endNr := calcMoQGroup(ct, g, MoqGroupDurMS)
+			if n := endNr - startNr; n != uint64(ct.GopLength) {
+				t.Fatalf("phase %d group %d: %d objects, GOP is %d", phase, g, n, ct.GopLength)
+			}
+			_, first := ct.CalcSample(startNr)
+			if !ct.Samples[first].IsSync() {
+				t.Fatalf("phase %d group %d: first object is source frame %d, not a keyframe",
+					phase, g, first)
+			}
+			// Every later object must be an ordinary frame of the same GOP.
+			for nr := startNr + 1; nr < endNr; nr++ {
+				_, orig := ct.CalcSample(nr)
+				if ct.Samples[orig].IsSync() {
+					t.Fatalf("phase %d group %d: object %d is a second keyframe (source frame %d)",
+						phase, g, nr-startNr, orig)
+				}
+			}
+		}
+	}
+}
+
+// TestValidateGroupAlignmentRejectsAnIndivisibleGop guards the load-time check.
+// Before it, such an asset loaded fine and served groups that began mid-GOP.
+func TestValidateGroupAlignmentRejectsAnIndivisibleGop(t *testing.T) {
+	a, err := LoadAsset("../assets/test10s", 1, 1)
+	if err != nil {
+		t.Fatalf("load asset: %v", err)
+	}
+	if err := a.validateGroupAlignment(); err != nil {
+		t.Fatalf("shipped asset should validate: %v", err)
+	}
+	// A 2 s GOP against a 1 s group: half the groups would carry no keyframe.
+	for i := range a.AltGroups {
+		for j := range a.AltGroups[i].Tracks {
+			if c := &a.AltGroups[i].Tracks[j]; c.ContentType == "video" && c.GopLength > 0 {
+				c.GopLength *= 2
+			}
+		}
+	}
+	if err := a.validateGroupAlignment(); err == nil {
+		t.Fatal("expected a GOP that does not divide the group duration to be rejected")
+	}
+}

@@ -19,7 +19,10 @@ import (
 )
 
 type server struct {
-	addr      string
+	addr string
+	// connect is a peer address to dial instead of listening on addr. Empty
+	// means listen, the default.
+	connect   string
 	tlsConfig *tls.Config
 	handler   *pub.Handler
 	sidePort  int
@@ -35,12 +38,16 @@ func (s *server) runServer(ctx context.Context) error {
 		go s.startSideServer()
 	}
 
+	if s.connect != "" {
+		return internal.RunMoQClient(ctx, s.connect, s.tlsConfig, s.handler)
+	}
+
 	return internal.RunMoQServer(ctx, s.addr, s.tlsConfig, s.handler)
 }
 
 func (s *server) startSideServer() {
 	// Validate certificate for WebTransport requirements
-	if err := s.validateCertificateForWebTransport(); err != nil {
+	if err := validateTLSConfigForWebTransport(s.tlsConfig); err != nil {
 		slog.Warn("Certificate does not meet WebTransport fingerprint requirements", "error", err)
 		slog.Warn("Fingerprint server may not work properly with WebTransport")
 	}
@@ -180,12 +187,12 @@ func (s *server) getCertificateFingerprint() string {
 	return hex.EncodeToString(fingerprint[:])
 }
 
-func (s *server) validateCertificateForWebTransport() error {
-	if len(s.tlsConfig.Certificates) == 0 {
+func validateTLSConfigForWebTransport(tlsConfig *tls.Config) error {
+	if len(tlsConfig.Certificates) == 0 {
 		return fmt.Errorf("no certificates found")
 	}
 
-	cert := s.tlsConfig.Certificates[0]
+	cert := tlsConfig.Certificates[0]
 	if len(cert.Certificate) == 0 {
 		return fmt.Errorf("certificate is empty")
 	}
@@ -208,7 +215,14 @@ func (s *server) validateCertificateForWebTransport() error {
 			x509Cert.PublicKeyAlgorithm.String())
 	}
 
-	// Check 3: Must be valid for 14 days or less
+	// Check 3: Must be currently valid
+	now := time.Now()
+	if now.Before(x509Cert.NotBefore) || now.After(x509Cert.NotAfter) {
+		return fmt.Errorf("certificate is not currently valid (not before: %s, not after: %s)",
+			x509Cert.NotBefore.Format(time.RFC3339), x509Cert.NotAfter.Format(time.RFC3339))
+	}
+
+	// Check 4: Must be valid for 14 days or less
 	validityDuration := x509Cert.NotAfter.Sub(x509Cert.NotBefore)
 	maxDuration := 14 * 24 * time.Hour
 	if validityDuration > maxDuration {

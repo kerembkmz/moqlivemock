@@ -45,13 +45,18 @@ var codecSpecs = map[string]codecSpec{
 
 func main() {
 	inPlace := flag.Bool("inplace", false, "overwrite the input file (default: write <name>.trimmed.mp4)")
+	frames := flag.Int("frames", 0, "target frame count to keep (0 = codec default for a ~10s loop)")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: %s [-inplace] <audio_*_aac.mp4|*_opus.mp4|*_ac3.mp4> ...\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "usage: %s [-inplace] [-frames N] <audio_*_aac.mp4|*_opus.mp4|*_ac3.mp4> ...\n", os.Args[0])
 		flag.PrintDefaults()
 	}
 	flag.Parse()
 	if flag.NArg() == 0 {
 		flag.Usage()
+		os.Exit(2)
+	}
+	if *frames < 0 {
+		log.Printf("-frames must be >= 0")
 		os.Exit(2)
 	}
 
@@ -60,6 +65,11 @@ func main() {
 		if err != nil {
 			log.Printf("%s: %v", path, err)
 			os.Exit(1)
+		}
+		// A positive -frames overrides the codec's default ~10s target so the
+		// audio loop can be sized to match an arbitrary video loop length.
+		if *frames > 0 {
+			spec.targetFrames = *frames
 		}
 		if err := trim(path, spec, *inPlace); err != nil {
 			log.Printf("%s: %v", path, err)

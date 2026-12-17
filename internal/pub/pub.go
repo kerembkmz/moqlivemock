@@ -39,6 +39,15 @@ type Handler struct {
 	// QlogFilter selects which qlog events reach Logfh; nil writes them all.
 	// Build one with qlogfilter.ParseClasses.
 	QlogFilter func(qlog.Event) bool
+	// AnnounceNamespaces pushes a PUBLISH_NAMESPACE for every served namespace
+	// once the session is up, instead of waiting to be asked.
+	//
+	// Off by default, which is right when the peer dialed us: it can discover
+	// what it wants with SUBSCRIBE_NAMESPACE, and pushing would tell it about
+	// namespaces it never asked for. It is required in the opposite direction,
+	// where mlmpub dials a relay that only listens -- such a relay has no way
+	// to ask, so an unannounced publisher is invisible to it.
+	AnnounceNamespaces bool
 }
 
 // Handle runs a MoQ session on the given connection, announces all namespaces,
@@ -63,7 +72,27 @@ func (h *Handler) Handle(ctx context.Context, conn moqtransport.Connection) {
 	}
 	slog.Info("MoQ session established", "version", session.Version())
 
-	// The namespaces are not pushed at the peer. mlmpub used to open a
+	if h.AnnounceNamespaces {
+		// Keep the handles alive for the life of the session: closing a
+		// NamespacePublication withdraws the announcement.
+		publications := make([]*moqtransport.NamespacePublication, 0, len(h.served()))
+		for _, ns := range h.served() {
+			publication, err := session.PublishNamespace(ctx, ns)
+			if err != nil {
+				slog.Error("failed to announce namespace", "namespace", ns, "error", err)
+				continue
+			}
+			slog.Info("announced namespace", "namespace", ns)
+			publications = append(publications, publication)
+		}
+		defer func() {
+			for _, publication := range publications {
+				_ = publication.Close()
+			}
+		}()
+	}
+
+	// Otherwise the namespaces are not pushed at the peer. mlmpub used to open a
 	// PUBLISH_NAMESPACE toward every session that connected, which told a
 	// subscriber about namespaces it had not asked for and made a prefix
 	// filter meaningless; discovery is what SUBSCRIBE_NAMESPACE is for, and

@@ -55,16 +55,22 @@ const (
 var cta608CC1Eng = []Accessibility{{Scheme: "urn:scte:dash:cc:cea-608:2015", Value: "CC1=eng"}}
 
 type ContentTrack struct {
-	Name                    string
-	ContentType             string
-	Language                string
-	SampleBitrate           uint32
-	TimeScale               uint32
-	Duration                uint32
-	GopLength               uint32
-	SampleDur               uint32
-	NrSamples               uint32
-	LoopDur                 uint32 // Loop duration in local timescale
+	Name          string
+	ContentType   string
+	Language      string
+	SampleBitrate uint32
+	TimeScale     uint32
+	Duration      uint32
+	GopLength     uint32
+	SampleDur     uint32
+	NrSamples     uint32
+	LoopDur       uint32 // Loop duration in local timescale
+	// ContentSampleOffset shifts which SOURCE sample a given sample number
+	// resolves to, without touching the presentation timestamp that number
+	// carries. Zero keeps the historical behaviour: content position follows
+	// wall-clock, so a process started at an arbitrary moment joins the loop at
+	// an arbitrary point. See SetContentStart and CalcSample.
+	ContentSampleOffset     uint64
 	SampleBatch             int
 	Samples                 []mp4.FullSample
 	SpecData                CodecSpecificData
@@ -385,7 +391,64 @@ func LoadAssetWithProtection(dirPath string, audioSampleBatch, videoSampleBatch 
 	if err := asset.setLoopDuration(); err != nil {
 		return nil, fmt.Errorf("could not set loop duration: %w", err)
 	}
+	if err := asset.validateGroupAlignment(); err != nil {
+		return nil, fmt.Errorf("asset cannot be served as MoQ groups: %w", err)
+	}
 	return asset, nil
+}
+
+// validateGroupAlignment enforces the assumption the grouping arithmetic makes.
+//
+// A MoQ group must be independently decodable, so it has to begin with a
+// keyframe. But groups are sliced by TIME here -- `CurrMoQGroupNr` is
+// `nowMS / MoqGroupDurMS` and `calcMoQGroup` converts that to sample numbers --
+// and nothing in that path looks at where the keyframes actually are. It
+// produces correct groups only because every asset shipped so far happens to
+// have a GOP that divides the group duration exactly, which makes time-slicing
+// and keyframe-slicing coincide.
+//
+// Load rejects an inconsistent GOP already ("gop length is not consistent"),
+// but never checked the GOP against the group duration. An asset with, say, a
+// 2 s GOP would load happily and then serve 1 s groups, half of which begin
+// mid-GOP with no keyframe -- a subscriber joining one could not decode until
+// the next. That failure is silent and looks like a client bug.
+//
+// A GOP shorter than the group is fine (the group is then a whole number of
+// GOPs and still opens on a keyframe); a GOP that does not divide it is not.
+func (a *Asset) validateGroupAlignment() error {
+	for _, ag := range a.AltGroups {
+		for i := range ag.Tracks {
+			t := &ag.Tracks[i]
+			if t.ContentType != "video" || t.GopLength == 0 {
+				continue
+			}
+			if t.SampleDur == 0 || t.TimeScale == 0 {
+				continue
+			}
+			// Samples per group, required to be a whole number: a fractional
+			// boundary would drift against the keyframes even with a matching
+			// GOP duration.
+			num := uint64(MoqGroupDurMS) * uint64(t.TimeScale)
+			den := uint64(1000) * uint64(t.SampleDur)
+			if num%den != 0 {
+				return fmt.Errorf(
+					"track %s: %d ms group is not a whole number of samples "+
+						"(timescale %d, sample duration %d)",
+					t.Name, MoqGroupDurMS, t.TimeScale, t.SampleDur)
+			}
+			perGroup := num / den
+			if perGroup%uint64(t.GopLength) != 0 {
+				gopMS := float64(t.GopLength) * float64(t.SampleDur) /
+					float64(t.TimeScale) * 1000
+				return fmt.Errorf(
+					"track %s: GOP is %d samples (%.1f ms) which does not divide "+
+						"the %d ms MoQ group (%d samples); groups would not all "+
+						"start on a keyframe",
+					t.Name, t.GopLength, gopMS, MoqGroupDurMS, perGroup)
+			}
+		}
+	}
+	return nil
 }
 
 // parseTracks parses all *.mp4 files in the specified dirPath and groups them by contentType.
@@ -1212,17 +1275,85 @@ func (t *ContentTrack) createFragment(chunkNr uint32, startNr, endNr uint64, cc 
 // CalcSample calculates the start time and original sample number for a given output sample number.
 func (t *ContentTrack) CalcSample(nr uint64) (startTime, origNr uint64) {
 	sampleDur := uint64(t.SampleDur)
-	startTime = nr * uint64(t.SampleDur)
-	nrWraps := startTime / uint64(t.LoopDur)
+	// The presentation timestamp is the caller's sample number, always: it is
+	// what keeps the stream live and what every timing decision downstream is
+	// made against. Only the lookup into the source asset is shifted, so a run
+	// can replay a chosen part of the loop while still being a live stream.
+	startTime = nr * sampleDur
+	contentTime := (nr + t.ContentSampleOffset) * sampleDur
+	nrWraps := contentTime / uint64(t.LoopDur)
 	wrapTime := nrWraps * uint64(t.LoopDur)
 	if lacking := wrapTime % sampleDur; lacking > 0 {
 		offset := sampleDur - lacking
 		wrapTime += offset
 	}
-	deltaTime := startTime - wrapTime
+	deltaTime := contentTime - wrapTime
 
 	origNr = deltaTime / sampleDur
 	return startTime, origNr
+}
+
+// SetContentStart pins where in the asset loop the live edge sits at nowMS, so
+// that repeated runs replay the same source frames instead of joining the loop
+// wherever wall-clock happens to have reached.
+//
+// Without this, content position is a function of absolute time: consecutive
+// repetitions of a 105 s experiment start ~115 s apart in the source, and each
+// one measures different frames. Frame size drives object size, object size
+// drives the delivery evidence a passive bandwidth estimator can collect, so
+// "same experiment, different content" is not a neutral difference -- it moves
+// the thing under measurement.
+//
+// The shift is computed in whole MoQ groups, not milliseconds. Pinning the live
+// edge to an exact millisecond is not enough to make runs comparable: group
+// boundaries fall on whole wall-clock seconds, so a shift that is not a whole
+// number of groups ROTATES the source frames inside each group. The same
+// content is then packaged differently from run to run -- the keyframe lands at
+// object 11 in one run and object 26 in the next, which changes the burst
+// structure of every group. Measured across six otherwise-identical fixed
+// quality runs before this: keyframe at object 11, 26, 20, 0, 24, 12.
+//
+// Working in group units also removes the sub-second phase of process start
+// entirely. `nowMS / groupMS` is the same integer for every millisecond within
+// a second, so the group a run begins on always carries source group
+// `offsetMS / groupMS`, exactly, with no rounding and no residual ambiguity.
+//
+// offsetMS is the position in the loop the live edge should be at when called.
+func (a *Asset) SetContentStart(nowMS uint64, offsetMS uint64) {
+	loopMS := uint64(a.LoopDurMS)
+	groupMS := uint64(MoqGroupDurMS)
+	if loopMS == 0 || groupMS == 0 {
+		return
+	}
+	loopGroups := loopMS / groupMS
+	if loopGroups == 0 {
+		return
+	}
+	// Which source group the run's first group must carry, and which group the
+	// clock is on. Both are integers, so the answer is exact.
+	nowGroup := (nowMS / groupMS) % loopGroups
+	wantGroup := (offsetMS / groupMS) % loopGroups
+	deltaGroups := (int64(wantGroup) - int64(nowGroup)) % int64(loopGroups)
+	if deltaGroups < 0 {
+		deltaGroups += int64(loopGroups)
+	}
+	delta := uint64(deltaGroups) * groupMS
+
+	for _, ag := range a.AltGroups {
+		for tNr := range ag.Tracks {
+			t := &ag.Tracks[tNr]
+			if t.SampleDur == 0 || t.LoopDur == 0 || t.TimeScale == 0 {
+				continue
+			}
+			sampleDur := uint64(t.SampleDur)
+			loopSamples := uint64(t.LoopDur) / sampleDur
+			if loopSamples == 0 {
+				continue
+			}
+			samples := delta * uint64(t.TimeScale) / 1000 / sampleDur
+			t.ContentSampleOffset = samples % loopSamples
+		}
+	}
 }
 
 // encryptFragment encrypts an encoded fragment and returns the decoded fragment.

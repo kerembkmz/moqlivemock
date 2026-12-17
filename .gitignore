@@ -7,6 +7,10 @@ assets/output/
 #non-clearkey DRM information
 assets/drm/
 
+# Encoded rendition ladders (hundreds of MB; regenerate with utils/videogen)
+assets/f1_720p/
+assets/bbb/
+
 #logs
 cmd/mlmpub/mlmpub.log
 cmd/mlmsub/mlmsub.log
@@ -42,6 +46,7 @@ findings/
 # Compiled binaries at repo root
 /mlmpub
 /mlmsub
+/trimaudio
 
 # Local dev helper run scripts
 cmd/mlmpub/run_mlmpub.sh

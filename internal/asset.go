@@ -924,6 +924,10 @@ func (a *Asset) GenLOCCatalogEntry(generatedAtMS int64) (*Catalog, error) {
 			default:
 				continue // Skip AC-3, EC-3
 			}
+			if ad, ok := ct.SpecData.(*AV1Data); ok && len(ad.spatialLayers) > 0 {
+				tracks = append(tracks, genLOCSVCTracks(&ct, ad, renderGroup)...)
+				continue
+			}
 
 			frameRate := float64(ct.TimeScale) / float64(ct.SampleDur)
 

@@ -459,7 +459,24 @@ const (
 	// it again to 0x10, publishing a settled registry table where -03 still
 	// carried "IANA, please assign" on its neighbours.
 	locPropTimestamp = 0x10
+
+	// locPropFrameMarking is the LOC Video Frame Marking property: an RFC 9626
+	// frame marking, length-prefixed because the ID is odd. Set on the spatial
+	// layers of SVC tracks only.
+	locPropFrameMarking = 0x09
 )
+
+// locFrameMarking is the two-octet RFC 9626 form for scalable streams, without
+// TL0PICIDX: |S|E|I|D|B|TID| then LID. An object holds a layer's whole frame,
+// so S and E are always set; there are no temporal layers, so TID is 0 and no
+// frame can be discarded (D).
+func locFrameMarking(spatialID byte, independent bool) []byte {
+	flags := byte(0xc0)
+	if independent {
+		flags |= 0x20
+	}
+	return []byte{flags, spatialID}
+}
 
 // PublishLOCTrack publishes LOC media track data (one raw frame per object) in MoQ groups,
 // pacing delivery to wall-clock time. Each object carries a LOC Timestamp property
@@ -467,11 +484,12 @@ const (
 // since the Unix epoch.
 func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 	asset *internal.Asset, trackName string) {
-	ct := asset.GetTrackByName(trackName)
-	if ct == nil {
+	locTrack := asset.GetLOCTrackByName(trackName)
+	if locTrack == nil {
 		slog.Error("track not found", "track", trackName)
 		return
 	}
+	ct, layer := locTrack.ContentTrack, locTrack.SpatialLayer
 	timebase := uint64(ct.TimeScale)
 	sampleDur := uint64(ct.SampleDur)
 	if timebase == 0 || sampleDur == 0 {
@@ -494,6 +512,16 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 	// Optional CTA-608 caption injection (no-op unless -cc608 installed an
 	// enabled generator on this video track).
 	captioner := newVideoCaptioner(ct)
+	priority := uint8(MediaPriority)
+	if layer != nil {
+		captioner = videoCaptioner{} // not supported on SVC layers
+		// A lower value is sent first, so a layer never holds up the ones it
+		// depends on.
+		priority += layer.SpatialID
+		if layer.SpatialID > 0 {
+			videoConfig = nil // the base layer carries it
+		}
+	}
 
 	now := time.Now().UnixMilli()
 	currGroupNr := internal.CurrMoQGroupNr(ct, uint64(now), internal.MoqGroupDurMS)
@@ -506,7 +534,7 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 		// Every object on this stream carries a LOC Timestamp property, and
 		// draft-18 puts the PROPERTIES bit in the subgroup header rather than
 		// per object, so it has to be declared when the stream is opened.
-		sg, err := publisher.OpenSubgroup(groupNr, 0, MediaPriority,
+		sg, err := publisher.OpenSubgroup(groupNr, 0, priority,
 			moqtransport.WithObjectProperties())
 		if err != nil {
 			slog.Error("failed to open subgroup", "error", err)
@@ -517,7 +545,7 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 		// anchor in whole seconds. ccSched is nil (no splicing) when captions
 		// are off.
 		ccSched := captioner.schedule(int64(groupNr), startNr, endNr)
-		slog.Info("writing LOC group", "track", ct.Name, "group", groupNr, "objects", endNr-startNr)
+		slog.Info("writing LOC group", "track", trackName, "group", groupNr, "objects", endNr-startNr)
 		objectID := uint64(0)
 		for sampleNr := startNr; sampleNr < endNr; sampleNr++ {
 			if ctx.Err() != nil {
@@ -526,6 +554,9 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 			}
 			_, origNr := ct.CalcSample(sampleNr)
 			sample := ct.Samples[origNr]
+			if layer != nil {
+				sample.Data = layer.Samples[origNr]
+			}
 			// Splice the frame's CTA-608 envelope before the (optional)
 			// videoConfig prepend, so the decoder configuration (AVC/HEVC
 			// parameter sets, AV1 sequence header OBU) stays ahead of the
@@ -560,8 +591,13 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 			properties := moqtransport.KVPList{
 				{Type: locPropTimestamp, ValueVarInt: timestampUs},
 			}
+			if layer != nil {
+				properties = append(properties, moqtransport.KeyValuePair{
+					Type: locPropFrameMarking, ValueBytes: locFrameMarking(layer.SpatialID, sample.IsSync()),
+				})
+			}
 			if _, err := sg.WriteObjectWithProperties(objectID, properties, payload); err != nil {
-				slog.Error("failed to write LOC object", "track", ct.Name, "group", groupNr,
+				slog.Error("failed to write LOC object", "track", trackName, "group", groupNr,
 					"object", objectID, "error", err)
 				_ = sg.Close()
 				return
@@ -572,7 +608,7 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 			slog.Error("failed to close subgroup", "error", err)
 			return
 		}
-		slog.Debug("published LOC group", "track", ct.Name, "group", groupNr, "objects", objectID)
+		slog.Debug("published LOC group", "track", trackName, "group", groupNr, "objects", objectID)
 		groupNr++
 	}
 }

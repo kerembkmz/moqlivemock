@@ -64,9 +64,20 @@ convention.
 | `mlm/cmsf/clear` | CMSF (CMAF chunks) | Always | *(none)* | Unencrypted tracks |
 | `mlm/cmsf/drm-{scheme}` | CMSF (CMAF chunks) | `-drmpath` set | `_drm` | Commercial DRM (Widevine/PlayReady/FairPlay via CPIX) |
 | `mlm/cmsf/eccp-{scheme}` | CMSF (CMAF chunks) | `-kid`/`-iv` set | `_eccp` | ClearKey/ECCP (explicit key over HTTP) |
-| `mlm/msf/clear` | LOC ([draft-mzanaty-moq-loc][LOC]) | Always | *(none)* | AVC video + AAC/Opus audio, clear only |
+| `mlm/msf/clear` | LOC ([draft-mzanaty-moq-loc][LOC]) | Always | *(none)* | AVC video + AAC/Opus audio, clear only. AV1 SVC: one track per layer, see [below](#av1-spatial-svc) |
 | `mlm/moq-mi/clear` | moq-mi ([draft-cenzano-moq-media-interop][moq-mi]) | When asset has AVC + AAC-LC/Opus | *(none)* | Catalogless, fixed track names `video0` / `audio0` |
 | `moq-test/interop` | — | Always | — | The [moq-interop-runner][interop-runner] test namespace. Never carries the publisher prefix: the runner addresses it as this exact tuple |
+
+### AV1 spatial SVC
+
+When an asset's AV1 track has several spatial layers (`assets/testsvc`),
+`mlm/msf/clear` offers one track per layer instead of the combined track:
+`video/s0`, `video/s1`, `video/s2`. In the catalog each carries its `spatialId`,
+its own size and bitrate, and `depends` on the layer below. To show layer N, a
+player subscribes to layers 0..N and joins the objects with the same group and
+object ID, lowest layer first. Lower layers get a higher send priority, and
+every object carries a LOC Video Frame Marking property (0x09). Temporal layers
+are not supported.
 
 ### Namespaces are tuples
 

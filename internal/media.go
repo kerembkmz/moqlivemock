@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"slices"
 
 	"github.com/Eyevinn/mp4ff/aac"
 	"github.com/Eyevinn/mp4ff/av1"
@@ -353,6 +354,7 @@ type AV1Data struct {
 	height         uint32
 	configOBUs     []byte
 	locNeedsConfig bool
+	spatialLayers  []AV1SpatialLayer // nil unless the track is spatial SVC
 }
 
 // initAV1Data initializes AV1Data from an init segment and samples.
@@ -379,6 +381,10 @@ func initAV1Data(init *mp4.InitSegment, samples []mp4.FullSample) (*AV1Data, err
 	ad.height = sh.Height()
 	ad.codec = sh.CodecString("av01")
 	ad.configOBUs = append([]byte(nil), av1C.ConfigOBUs...)
+	ad.spatialLayers, err = splitAV1SpatialLayers(samples, sh)
+	if err != nil {
+		return nil, fmt.Errorf("could not split AV1 spatial layers: %w", err)
+	}
 
 	// Decide whether LOC needs the sequence header prepended in-band. LOC has
 	// no init segment, so every keyframe must be self-contained. SVT-AV1/ffmpeg
@@ -398,17 +404,20 @@ func initAV1Data(init *mp4.InitSegment, samples []mp4.FullSample) (*AV1Data, err
 	return ad, nil
 }
 
-// keyframeHasAV1SeqHeader reports whether the first sync sample begins with an
+// keyframeHasAV1SeqHeader reports whether the first sync sample contains an
 // AV1 sequence-header OBU (i.e. the coded keyframes already carry the decoder
-// config in-band). Returns false if there is no sync sample or it cannot be
+// config in-band). It need not come first: a temporal delimiter may precede it.
+// Returns false if there is no sync sample or it cannot be
 // parsed, so the caller conservatively prepends the config for LOC.
 func keyframeHasAV1SeqHeader(samples []mp4.FullSample) bool {
 	for i := range samples {
 		if !samples[i].IsSync() {
 			continue
 		}
-		hdr, err := av1.ParseOBUHeader(samples[i].Data)
-		return err == nil && hdr.Type == av1.OBUSequenceHeader
+		obus, err := av1.SplitOBUs(samples[i].Data)
+		return err == nil && slices.ContainsFunc(obus, func(o av1.OBU) bool {
+			return o.Header.Type == av1.OBUSequenceHeader
+		})
 	}
 	return false
 }

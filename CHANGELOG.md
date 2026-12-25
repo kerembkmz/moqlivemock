@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- AV1 spatial SVC over LOC: each spatial layer is published as its own track
+  (`video/s0`, `video/s1`, ...), with `spatialId` and `depends` in the catalog and
+  a Video Frame Marking property on every object. New test asset `testsvc`.
+
+### Fixed
+
+- AV1 keyframes that start with a temporal delimiter got a second sequence header
+  prepended over LOC. The check for one looked only at the first OBU.
+
 ## [0.15.1] - 2026-09-21
 
 A loop-duration overflow kept assets longer than about 50s from loading at all,

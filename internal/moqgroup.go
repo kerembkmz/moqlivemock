@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/Eyevinn/locmaf"
+	"github.com/Eyevinn/mp4ff/mp4"
 
 	"github.com/Eyevinn/moqlivemock/internal/cc608"
 )
@@ -23,6 +24,9 @@ type MoQGroup struct {
 	startNr    uint64
 	endNr      uint64
 	MoQObjects []MoQObject
+	// objEndMS is the wall-clock availability time in ms of each object,
+	// set for subtitle groups whose objects follow the video cadence.
+	objEndMS []uint64
 }
 
 type MoQObject []byte
@@ -49,13 +53,26 @@ func GenMoQGroup(track *ContentTrack, groupNr uint64, sampleBatch int,
 	// disabled/absent generator, a non-video track, or a codec with no caption
 	// carriage, in which case createFragment does no splicing at all.
 	cc := track.newGroupCCSplice(groupNr, startNr, endNr)
+	// A group starts at a random-access point, so its chunks are one decode
+	// sequence for encryption, which AV1 needs to carry reference-frame state
+	// from chunk to chunk. enc is nil for a clear track.
+	enc, err := track.newEncryptor()
+	if err != nil {
+		return nil, err
+	}
+	// One fragment for the whole group, reset for each chunk: each chunk is
+	// encoded into bytes of its own before the next is made.
+	frag, err := mp4.CreateFragment(uint32(groupNr), trackID)
+	if err != nil {
+		return nil, err
+	}
 	v02State := locmaf.NewState()
 	for i := startNr; i < endNr; i += uint64(sampleBatch) {
 		firstSample := i
 		endSample := min(i+uint64(sampleBatch), endNr)
 		switch packaging {
 		case "cmaf":
-			chunk, err := track.GenCMAFChunk(uint32(groupNr), firstSample, endSample, cc)
+			chunk, err := track.GenCMAFChunk(uint32(groupNr), firstSample, endSample, cc, enc, frag)
 			if err != nil {
 				return nil, fmt.Errorf("failed to generate CMAF chunk for group %d, samples %d-%d: %w",
 					groupNr, firstSample, endSample, err)
@@ -64,7 +81,7 @@ func GenMoQGroup(track *ContentTrack, groupNr uint64, sampleBatch int,
 			mq.MoQObjects = append(mq.MoQObjects, chunk)
 		case "locmaf":
 			// "locmaf" packaging is LOCMAF (versioned by locmafVersion).
-			chunk, err := track.GenLocmafChunk(uint32(groupNr), firstSample, endSample, v02State, cc)
+			chunk, err := track.GenLocmafChunk(uint32(groupNr), firstSample, endSample, v02State, cc, enc, frag)
 			if err != nil {
 				return nil, fmt.Errorf("failed to generate locmaf chunk for group %d, samples %d-%d: %w",
 					groupNr, firstSample, endSample, err)
@@ -72,6 +89,7 @@ func GenMoQGroup(track *ContentTrack, groupNr uint64, sampleBatch int,
 			mq.MoQObjects = append(mq.MoQObjects, chunk)
 		}
 	}
+	track.endEncryption(enc)
 	return mq, nil
 }
 
@@ -105,14 +123,21 @@ func CalcLOCGroupRange(track *ContentTrack, groupNr uint64, constantDurMS uint32
 }
 
 func calcMoQGroup(track *ContentTrack, nr uint64, constantDurMS uint32) (startNr, endNr uint64) {
-	startTime := nr * uint64(constantDurMS) * uint64(track.TimeScale) / 1000
-	endTime := (nr + 1) * uint64(constantDurMS) * uint64(track.TimeScale) / 1000
-	startNr = startTime / uint64(track.SampleDur)
-	if startTime%uint64(track.SampleDur) != 0 {
+	return calcGroupSampleRange(track.TimeScale, track.SampleDur, nr, constantDurMS)
+}
+
+// calcGroupSampleRange returns the [startNr, endNr) sample range of group nr
+// for samples of duration sampleDur in timeScale, with groups of an average
+// duration of constantDurMS milliseconds.
+func calcGroupSampleRange(timeScale, sampleDur uint32, nr uint64, constantDurMS uint32) (startNr, endNr uint64) {
+	startTime := nr * uint64(constantDurMS) * uint64(timeScale) / 1000
+	endTime := (nr + 1) * uint64(constantDurMS) * uint64(timeScale) / 1000
+	startNr = startTime / uint64(sampleDur)
+	if startTime%uint64(sampleDur) != 0 {
 		startNr++
 	}
-	endNr = endTime / uint64(track.SampleDur)
-	if endTime%uint64(track.SampleDur) != 0 {
+	endNr = endTime / uint64(sampleDur)
+	if endTime%uint64(sampleDur) != 0 {
 		endNr++
 	}
 	return startNr, endNr

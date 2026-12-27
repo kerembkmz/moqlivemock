@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Eyevinn/locmaf"
@@ -390,7 +391,8 @@ func TestLoadAsset(t *testing.T) {
 			cmafCount++
 		case "locmaf":
 			locmafCount++
-			require.Equal(t, locmaf.Version, track.LocmafVersion)
+			require.Equal(t, "version="+locmaf.Version, track.PackagingMetadata)
+			require.Empty(t, track.LocmafVersion)
 		}
 	}
 	require.Equal(t, cmafCount, locmafCount, "equal number of cmaf and locmaf variants")
@@ -427,9 +429,39 @@ func TestCreateProtectedTracksDoesNotMutateOriginalTrackInit(t *testing.T) {
 	require.NotEqual(t, videoInitBefore, protectedVideoInit, "protected track should have modified init data")
 }
 
+// TestCMSFCatalogOpusCodec checks that the CMAF and LOCMAF Opus tracks carry
+// the codecs string "opus", which MSE accepts, and not the sample entry 4CC
+// "Opus", which the init segment keeps.
+func TestCMSFCatalogOpusCodec(t *testing.T) {
+	asset, err := LoadAsset("../assets/test10s", 1, 1)
+	require.NoError(t, err)
+	cat, err := asset.GenCMAFCatalogEntry("cmsf/clear", ProtectionNone, 0)
+	require.NoError(t, err)
+
+	opusTracks := 0
+	for i := range cat.Tracks {
+		tr := &cat.Tracks[i]
+		if !strings.Contains(tr.Name, "opus") {
+			continue
+		}
+		opusTracks++
+		assert.Equal(t, "opus", tr.Codec, tr.Name)
+		initData, ok := cat.InitDataFor(tr)
+		require.True(t, ok, tr.Name)
+		raw, err := base64.StdEncoding.DecodeString(initData)
+		require.NoError(t, err)
+		f, err := mp4.DecodeFileSR(bits.NewFixedSliceReader(raw))
+		require.NoError(t, err)
+		sampleEntry, err := f.Init.Moov.Trak.Mdia.Minf.Stbl.Stsd.GetSampleDescription(0)
+		require.NoError(t, err)
+		assert.Equal(t, "Opus", sampleEntry.Type(), tr.Name)
+	}
+	assert.Equal(t, 4, opusTracks, "two Opus renditions, each as CMAF and LOCMAF")
+}
+
 // TestUnifiedCatalogSharesInitData verifies that the CMAF and LOCMAF variants
 // of each rendition reference a single shared entry in the InitDataList
-// (draft-ietf-moq-msf-01 initRef), and that every initRef resolves.
+// (draft-ietf-moq-msf-02 initRef), and that every initRef resolves.
 func TestUnifiedCatalogSharesInitData(t *testing.T) {
 	asset, err := LoadAsset("../assets/test10s", 1, 1)
 	require.NoError(t, err)
@@ -437,6 +469,7 @@ func TestUnifiedCatalogSharesInitData(t *testing.T) {
 	cat, err := asset.GenCMAFCatalogEntry("cmsf/clear", ProtectionNone, 1234567890000)
 	require.NoError(t, err)
 	require.NotEmpty(t, cat.Tracks)
+	assert.Equal(t, "draft-02", cat.Version)
 
 	// Locate a CMAF video track and its LOCMAF counterpart.
 	var cmafVideo, locmafVideo *Track
@@ -519,7 +552,7 @@ func TestGen20sCMAFStreams(t *testing.T) {
 			nrSamples := int(20 * tr.TimeScale / tr.SampleDur)
 			groupNr := uint32(0)
 			for nr := range nrSamples {
-				chunk, err := tr.GenCMAFChunk(groupNr, uint64(nr), uint64(nr+1), nil)
+				chunk, err := tr.GenCMAFChunk(groupNr, uint64(nr), uint64(nr+1), nil, nil, nil)
 				require.NoError(t, err)
 				_, err = ofh.Write(chunk)
 				require.NoError(t, err)
@@ -663,7 +696,7 @@ func checkDecryptedTracksMatchExactly(t *testing.T, drm *DRMInfo, suffix string)
 				nrSamples := int(3 * tr.TimeScale / tr.SampleDur)
 				groupNr := uint32(0)
 				for nr := range nrSamples {
-					chunk, err := tr.GenCMAFChunk(groupNr, uint64(nr), uint64(nr+1), nil)
+					chunk, err := tr.GenCMAFChunk(groupNr, uint64(nr), uint64(nr+1), nil, nil, nil)
 					if err != nil {
 						t.Fatalf("chunk generation failed for track=%s codec=%s scheme=%s encStatus=%s chunkNr=%d: %v",
 							tr.Name, tr.SpecData.Codec(), drm.ContentProtections[0].Scheme, encryptionStatus, nr, err)

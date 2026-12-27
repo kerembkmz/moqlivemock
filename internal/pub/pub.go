@@ -15,10 +15,6 @@ import (
 	"github.com/mengelbart/qlog"
 )
 
-const (
-	MediaPriority = 128
-)
-
 // NamespaceEntry pairs an announcement namespace with its catalog.
 type NamespaceEntry struct {
 	Namespace []string
@@ -58,9 +54,14 @@ func (h *Handler) Handle(ctx context.Context, conn moqtransport.Connection) {
 		SubscribeNamespaceHandler: h.getSubscribeNamespaceHandler(),
 		SubscribeHandler:          h.getSubscribeHandler(ctx),
 		FetchHandler:              h.getFetchHandler(),
+		FillHandler:               h.getFillHandler(),
 		Implementation:            "Eyevinn/moqlivemock",
 		Qlogger: qlogfilter.Wrap(qlog.NewQLOGHandler(h.Logfh, "MoQ QLOG", "MoQ QLOG",
 			conn.Perspective().String(), moqtransport.QlogSchema), h.QlogFilter),
+		// The publisher priority is what varies per track (priority.go); the
+		// subscribers leave subscriber priority at its default. So the few
+		// urgency levels the transport has go to the publisher's priority.
+		PriorityMapper: moqtransport.PublisherPriorityMapper,
 	}
 	slog.Info("starting MoQ session", "perspective", conn.Perspective())
 	if err := session.Run(ctx, conn); err != nil {
@@ -195,26 +196,9 @@ func (h *Handler) findNamespace(ns []string) *NamespaceEntry {
 	return nil
 }
 
-// locationLess reports whether a precedes b in (group, object) order.
-func locationLess(a, b moqtransport.Location) bool {
-	if a.Group != b.Group {
-		return a.Group < b.Group
-	}
-	return a.Object < b.Object
-}
-
-// locationInFetchRange reports whether loc falls within a FETCH's requested
-// [start, end) range. An EndObject of 0 means "to the end of EndGroup" per the
-// FETCH semantics (draft-ietf-moq-transport §9.16.3).
-func locationInFetchRange(loc, start, end moqtransport.Location) bool {
-	if locationLess(loc, start) {
-		return false
-	}
-	if end.Object == 0 {
-		return loc.Group <= end.Group
-	}
-	return locationLess(loc, end)
-}
+// catalogLocation is where the catalog lives: it is a single Object, {0, 0},
+// so that is also its subscription's Largest Object.
+var catalogLocation = moqtransport.Location{Group: 0, Object: 0}
 
 func (h *Handler) getFetchHandler() moqtransport.FetchHandler {
 	return moqtransport.FetchHandlerFunc(func(r *moqtransport.FetchRequest) {
@@ -238,45 +222,86 @@ func (h *Handler) getFetchHandler() moqtransport.FetchHandler {
 			return
 		}
 
+		// The catalog is the Track's only Object, so any range that is not
+		// empty holds it. One that starts after it is INVALID_RANGE (draft-22
+		// Section 9.20.9). A draft-18 joining FETCH arrives already resolved
+		// against its subscription, and resolves the same way.
+		rng, ok := r.Range(catalogLocation, true)
+		if !ok {
+			if err := r.Reject(moqtransport.RequestErrorInvalidRange, "range starts after the catalog"); err != nil {
+				slog.Error("failed to reject fetch", "error", err)
+			}
+			return
+		}
 		response, err := r.Accept()
 		if err != nil {
 			slog.Error("failed to accept fetch", "error", err)
 			return
 		}
-		// The catalog is a single object at {group:0, object:0}. Honor the
-		// requested range -- already resolved against the subscription for a
-		// joining fetch -- and serve the object only when it covers {0,0}; any
-		// other range yields an empty response, which is a FETCH_HEADER and a
-		// FIN and is a meaningful answer in itself.
-		start, end := r.Range()
-		catalogLoc := moqtransport.Location{Group: 0, Object: 0}
-		if locationInFetchRange(catalogLoc, start, end) {
-			catalogJSON, err := json.Marshal(nsEntry.Catalog)
-			if err != nil {
-				slog.Error("failed to marshal catalog", "error", err)
-				return
-			}
-			if err := response.WriteObject(moqtransport.Object{
-				GroupID:  0,
-				ObjectID: 0,
-				Priority: MediaPriority,
-				Payload:  catalogJSON,
-			}); err != nil {
-				slog.Error("failed to write catalog via fetch", "error", err)
-				response.Reset(moqtransport.StreamErrorInternal)
-				return
-			}
-			joining, isJoining := r.Joining()
-			slog.Info("served catalog via FETCH", "namespace", r.Namespace(),
-				"joining", isJoining, "joiningRequestID", joining, "start", start, "end", end)
-		} else {
-			slog.Info("FETCH range excludes catalog object {0,0}; empty response",
-				"namespace", r.Namespace(), "start", start, "end", end)
+		if !h.serveCatalog(response, nsEntry) {
+			return
 		}
-		if err := response.Close(); err != nil {
-			slog.Error("failed to close fetch stream", "error", err)
+		joining, isJoining := r.Joining()
+		slog.Info("served catalog via FETCH", "namespace", r.Namespace(),
+			"joining", isJoining, "joiningRequestID", joining, "range", rng)
+	})
+}
+
+// getFillHandler serves the fills a draft-22 subscriber asks for along with a
+// SUBSCRIBE, which is how it joins a track at its current Group. As with
+// FETCH, only the catalog has a past to fill from: the media tracks are
+// generated live, from the next Group on. Refusing a fill resets its stream
+// and leaves the subscription alone.
+func (h *Handler) getFillHandler() moqtransport.FillHandler {
+	return moqtransport.FillHandlerFunc(func(r *moqtransport.FillRequest) {
+		nsEntry := h.findNamespace(r.Namespace())
+		if nsEntry == nil || nsEntry.Packaging == "moqmi" || r.Track() != "catalog" ||
+			!r.Range().Contains(catalogLocation) {
+			slog.Info("refusing fill", "namespace", r.Namespace(), "track", r.Track(),
+				"range", r.Range())
+			if err := r.Reject(moqtransport.StreamErrorInternal); err != nil {
+				slog.Debug("failed to refuse fill", "error", err)
+			}
+			return
+		}
+		response, err := r.Accept()
+		if err != nil {
+			slog.Error("failed to open fill", "error", err)
+			return
+		}
+		if h.serveCatalog(response, nsEntry) {
+			slog.Info("served catalog via fill", "namespace", r.Namespace(), "range", r.Range())
 		}
 	})
+}
+
+// serveCatalog writes the catalog Object to a FETCH or fill response and
+// closes it, and reports whether it got that far.
+func (h *Handler) serveCatalog(response *moqtransport.FetchResponse, nsEntry *NamespaceEntry) bool {
+	catalogJSON, err := json.Marshal(nsEntry.Catalog)
+	if err != nil {
+		slog.Error("failed to marshal catalog", "error", err)
+		response.Reset(moqtransport.StreamErrorInternal)
+		return false
+	}
+	// The priority travels with the object. It does not schedule the
+	// stream: a FETCH response can mix priorities, so moqtransport
+	// schedules it at the default publisher priority.
+	if err := response.WriteObject(moqtransport.Object{
+		GroupID:  catalogLocation.Group,
+		ObjectID: catalogLocation.Object,
+		Priority: CatalogPriority,
+		Payload:  catalogJSON,
+	}); err != nil {
+		slog.Error("failed to write catalog", "error", err)
+		response.Reset(moqtransport.StreamErrorInternal)
+		return false
+	}
+	if err := response.Close(); err != nil {
+		slog.Error("failed to close catalog response", "error", err)
+		return false
+	}
+	return true
 }
 
 func (h *Handler) getSubscribeHandler(ctx context.Context) moqtransport.SubscribeHandler {
@@ -335,13 +360,12 @@ func (h *Handler) getSubscribeHandler(ctx context.Context) moqtransport.Subscrib
 		if track == "catalog" {
 			// Advertise the catalog's largest location so subscribers can
 			// resolve a relative Joining FETCH (offset 0) against this
-			// subscription per MSF draft-01 §5. The catalog is a single full
+			// subscription per MSF draft-02 §5. The catalog is a single full
 			// object at {group:0, object:0}. We still write object 0 on the
 			// subscription below for backward compatibility with
 			// subscribe-only clients; joining clients dedupe it against the
 			// FETCH (objects <= largest are skipped on the subscription).
-			subscription := accept(moqtransport.WithLargestObject(
-				moqtransport.Location{Group: 0, Object: 0}))
+			subscription := accept(moqtransport.WithLargestObject(catalogLocation))
 			if subscription == nil {
 				return
 			}
@@ -352,13 +376,14 @@ func (h *Handler) getSubscribeHandler(ctx context.Context) moqtransport.Subscrib
 		}
 
 		// Check for subtitle tracks first.
-		if st := h.Asset.GetSubtitleTrackByName(track); st != nil {
+		if st, packaging := h.Asset.ResolveSubtitleTrack(track); st != nil {
 			subscription := accept()
 			if subscription == nil {
 				return
 			}
-			slog.Info("got subtitle subscription", "track", st.Name, "namespace", namespace)
-			go PublishSubtitleTrack(ctx, subscription, st)
+			slog.Info("got subtitle subscription", "track", track, "namespace", namespace,
+				"packaging", packaging)
+			go PublishSubtitleTrack(ctx, subscription, st, track, packaging)
 			return
 		}
 
@@ -390,7 +415,7 @@ func (h *Handler) writeCatalog(subscription *moqtransport.Subscription, nsEntry 
 	if err != nil {
 		return fmt.Errorf("marshalling catalog: %w", err)
 	}
-	sg, err := subscription.OpenSubgroup(0, 0, MediaPriority, moqtransport.WithEndOfGroup())
+	sg, err := subscription.OpenSubgroup(0, 0, CatalogPriority, moqtransport.WithEndOfGroup())
 	if err != nil {
 		return fmt.Errorf("opening subgroup: %w", err)
 	}
@@ -421,7 +446,7 @@ func PublishTrack(ctx context.Context, publisher *moqtransport.Subscription,
 		if ctx.Err() != nil {
 			return
 		}
-		sg, err := publisher.OpenSubgroup(groupNr, 0, MediaPriority)
+		sg, err := publisher.OpenSubgroup(groupNr, 0, trackPriority(ct))
 		if err != nil {
 			slog.Error("failed to open subgroup", "error", err)
 			return
@@ -447,8 +472,14 @@ func PublishTrack(ctx context.Context, publisher *moqtransport.Subscription,
 	}
 }
 
-// LOC Object Property IDs from draft-ietf-moq-loc-04 §2.3.1.
+// LOC Object Property IDs from draft-ietf-moq-loc-05 §2.3.
 const (
+	// locPropVideoFrameMarking is the LOC Video Frame Marking property
+	// (§2.3.2.2): the frame marking of RFC 9626 Section 3 as a length-prefixed
+	// value. It lets a receiver find the independent frames without parsing
+	// the bitstream.
+	locPropVideoFrameMarking = 0x09
+
 	// locPropTimestamp is the LOC Timestamp property: microseconds since the
 	// Unix epoch when no Timescale property is present.
 	//
@@ -466,11 +497,11 @@ const (
 	locPropFrameMarking = 0x09
 )
 
-// locFrameMarking is the two-octet RFC 9626 form for scalable streams, without
+// svcFrameMarking is the two-octet RFC 9626 form for scalable streams, without
 // TL0PICIDX: |S|E|I|D|B|TID| then LID. An object holds a layer's whole frame,
 // so S and E are always set; there are no temporal layers, so TID is 0 and no
 // frame can be discarded (D).
-func locFrameMarking(spatialID byte, independent bool) []byte {
+func svcFrameMarking(spatialID byte, independent bool) []byte {
 	flags := byte(0xc0)
 	if independent {
 		flags |= 0x20
@@ -478,10 +509,24 @@ func locFrameMarking(spatialID byte, independent bool) []byte {
 	return []byte{flags, spatialID}
 }
 
+// locFrameMarking returns the Video Frame Marking value for an Object that holds
+// one whole frame: the one-byte form of RFC 9626 Section 3.2 with S (start of
+// frame) and E (end of frame) set, and I set for an independent frame. D
+// (discardable) stays 0, since mlmpub does not know which frames can be dropped.
+func locFrameMarking(independent bool) []byte {
+	const startOfFrame, endOfFrame, independentFrame = 0x80, 0x40, 0x20
+	marking := byte(startOfFrame | endOfFrame)
+	if independent {
+		marking |= independentFrame
+	}
+	return []byte{marking}
+}
+
 // PublishLOCTrack publishes LOC media track data (one raw frame per object) in MoQ groups,
 // pacing delivery to wall-clock time. Each object carries a LOC Timestamp property
-// (draft-ietf-moq-loc-03 §2.3.1.1) with the sample presentation time in microseconds
-// since the Unix epoch.
+// (draft-ietf-moq-loc-05 §2.3.1.1) with the sample presentation time in microseconds
+// since the Unix epoch, and each video object also a Video Frame Marking property
+// (§2.3.2.2) that marks the key frames.
 func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 	asset *internal.Asset, trackName string) {
 	locTrack := asset.GetLOCTrackByName(trackName)
@@ -512,7 +557,7 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 	// Optional CTA-608 caption injection (no-op unless -cc608 installed an
 	// enabled generator on this video track).
 	captioner := newVideoCaptioner(ct)
-	priority := uint8(MediaPriority)
+	priority := trackPriority(ct)
 	if layer != nil {
 		captioner = videoCaptioner{} // not supported on SVC layers
 		// A lower value is sent first, so a layer never holds up the ones it
@@ -593,7 +638,11 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 			}
 			if layer != nil {
 				properties = append(properties, moqtransport.KeyValuePair{
-					Type: locPropFrameMarking, ValueBytes: locFrameMarking(layer.SpatialID, sample.IsSync()),
+					Type: locPropFrameMarking, ValueBytes: svcFrameMarking(layer.SpatialID, sample.IsSync()),
+				})
+			} else if ct.ContentType == "video" {
+				properties = append(properties, moqtransport.KeyValuePair{
+					Type: locPropVideoFrameMarking, ValueBytes: locFrameMarking(sample.IsSync()),
 				})
 			}
 			if _, err := sg.WriteObjectWithProperties(objectID, properties, payload); err != nil {
@@ -613,34 +662,37 @@ func PublishLOCTrack(ctx context.Context, publisher *moqtransport.Subscription,
 	}
 }
 
-// PublishSubtitleTrack publishes subtitle track data in MoQ groups, pacing delivery to wall-clock time.
-func PublishSubtitleTrack(ctx context.Context, publisher *moqtransport.Subscription, st *internal.SubtitleTrack) {
+// PublishSubtitleTrack publishes subtitle track data in MoQ groups, one object
+// per video object, pacing each object to the wall-clock end of its chunk.
+// trackName is the catalog name, which for packaging "locmaf" carries the
+// LOCMAF suffix.
+func PublishSubtitleTrack(ctx context.Context, publisher *moqtransport.Subscription, st *internal.SubtitleTrack,
+	trackName, packaging string) {
 	now := time.Now().UnixMilli()
 	currGroupNr := internal.CurrSubtitleGroupNr(uint64(now), internal.MoqGroupDurMS)
 	groupNr := currGroupNr + 1 // Start stream on next group
-	slog.Info("publishing subtitle track", "track", st.Name, "group", groupNr)
+	slog.Info("publishing subtitle track", "track", trackName, "group", groupNr)
 
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 
-		sg, err := publisher.OpenSubgroup(groupNr, 0, MediaPriority)
+		sg, err := publisher.OpenSubgroup(groupNr, 0, SubtitlePriority)
 		if err != nil {
 			slog.Error("failed to open subgroup for subtitle", "error", err)
 			return
 		}
 
-		mg, err := internal.GenSubtitleGroup(st, groupNr, internal.MoqGroupDurMS)
+		mg, err := internal.GenSubtitleGroup(st, groupNr, internal.MoqGroupDurMS, packaging)
 		if err != nil {
 			slog.Error("failed to generate subtitle group", "error", err)
 			return
 		}
 
-		slog.Info("writing MoQ subtitle group", "track", st.Name, "group", groupNr, "objects", len(mg.MoQObjects))
+		slog.Debug("writing MoQ subtitle group", "track", trackName, "group", groupNr, "objects", len(mg.MoQObjects))
 
-		// Subtitle groups have 1 object - write it with proper timing
-		err = WriteSubtitleGroup(ctx, mg, groupNr, sg.WriteObject)
+		err = internal.WriteSubtitleGroup(ctx, mg, sg.WriteObject)
 		if err != nil {
 			slog.Error("failed to write subtitle MoQ group", "error", err)
 			return
@@ -652,45 +704,9 @@ func PublishSubtitleTrack(ctx context.Context, publisher *moqtransport.Subscript
 			return
 		}
 
-		slog.Debug("published subtitle MoQ group", "track", st.Name, "group", groupNr)
+		slog.Debug("published subtitle MoQ group", "track", trackName, "group", groupNr)
 		groupNr++
 	}
-}
-
-// WriteSubtitleGroup writes subtitle objects with appropriate timing.
-func WriteSubtitleGroup(ctx context.Context, moq *internal.MoQGroup, groupNr uint64, cb internal.ObjectWriter) error {
-	// Calculate when this group should be sent (at the start of the group)
-	groupStartTimeMS := int64(groupNr * uint64(internal.MoqGroupDurMS))
-
-	for nr, moqObj := range moq.MoQObjects {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-
-		now := time.Now().UnixMilli()
-		waitTime := groupStartTimeMS - now
-
-		if waitTime <= 0 {
-			// Already past time, send immediately
-			_, err := cb(uint64(nr), moqObj)
-			if err != nil {
-				return err
-			}
-			continue
-		}
-
-		// Wait until the start of the group period
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(time.Duration(waitTime) * time.Millisecond):
-			_, err := cb(uint64(nr), moqObj)
-			if err != nil {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func tupleEqual(a, b []string) bool {

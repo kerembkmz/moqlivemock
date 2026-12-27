@@ -47,7 +47,7 @@ func TestSVCPublish(t *testing.T) {
 				obj, err := track.ReadObject(t.Context())
 				require.NoError(t, err)
 				require.EqualValues(t, frame%25, obj.ObjectID)
-				require.EqualValues(t, pub.MediaPriority+id, obj.Priority)
+				require.EqualValues(t, pub.VideoPriority+id, obj.Priority)
 
 				layer := asset.GetLOCTrackByName(fmt.Sprintf("video/s%d", id))
 				origNr := (obj.GroupID*25 + obj.ObjectID) % uint64(len(layer.ContentTrack.Samples))

@@ -3,6 +3,7 @@ package relay
 import (
 	"errors"
 	"log/slog"
+	"sync/atomic"
 
 	"github.com/Eyevinn/moqtransport"
 )
@@ -23,35 +24,51 @@ type fwdItem struct {
 
 // subscriber is one downstream subscription being fed from a relayTrack. The
 // dispatch loop enqueues (never blocking) and the subscriber's own writer
-// goroutine drains; behind/behindGroup are guarded by the track's mutex.
+// goroutine drains; behind, behindGroup and floor are guarded by the track's
+// mutex.
 type subscriber struct {
 	sub   *moqtransport.Subscription
 	queue chan fwdItem
 	done  chan publishEnd // buffered 1: the end always gets through
 
-	// Guarded by relayTrack.mu, mutated only by dispatch.
+	// Guarded by relayTrack.mu. Mutated by dispatch, and set by attach for a
+	// subscriber that joins while the newest group is dropped from the cache.
 	behind      bool
 	behindGroup uint64
+	// floor is the group the subscriber last resynced at. Objects of earlier
+	// groups, still arriving on other streams, are no longer sent to it.
+	floor uint64
+
+	// maxBytes caps queuedBytes, what the queued objects cost (objectCost);
+	// zero means no cap. Dispatch adds, under the track's mutex, and the
+	// writer subtracts as it takes objects off the queue.
+	maxBytes    int64
+	queuedBytes atomic.Int64
 
 	// Writer-goroutine state.
 	open map[sgKey]*moqtransport.Subgroup
 }
 
-func newSubscriber(sub *moqtransport.Subscription, queueLen int) *subscriber {
+func newSubscriber(sub *moqtransport.Subscription, queueLen int, queueBytes int64) *subscriber {
 	return &subscriber{
-		sub:   sub,
-		queue: make(chan fwdItem, queueLen),
-		done:  make(chan publishEnd, 1),
-		open:  make(map[sgKey]*moqtransport.Subgroup),
+		sub:      sub,
+		queue:    make(chan fwdItem, queueLen),
+		maxBytes: queueBytes,
+		done:     make(chan publishEnd, 1),
+		open:     make(map[sgKey]*moqtransport.Subgroup),
 	}
 }
 
 // enqueue hands an object to the subscriber without ever blocking the
-// dispatch loop. A full queue puts the subscriber "behind": objects are
-// dropped until a later group starts (its first object, ID 0) and the queue
-// has room again, at which point a resync item tells the writer to reset its
-// open subgroups. Called with the track's mutex held.
+// dispatch loop. A full queue, by count or by bytes, puts the subscriber
+// "behind": objects are dropped until a later group starts (its first
+// object, ID 0) and the queue has room again, at which point a resync item
+// tells the writer to reset its open subgroups. Called with the track's
+// mutex held.
 func (s *subscriber) enqueue(obj *moqtransport.Object) {
+	if obj.GroupID < s.floor {
+		return
+	}
 	if s.behind {
 		// Resync only at a real group start; an end-of-subgroup marker for a
 		// subgroup this subscriber dropped means nothing to it.
@@ -59,18 +76,46 @@ func (s *subscriber) enqueue(obj *moqtransport.Object) {
 			obj.EndsSubgroup || obj.SubgroupReset {
 			return
 		}
+		if !s.fits(obj) {
+			return
+		}
 		select {
 		case s.queue <- fwdItem{resync: true}:
 			s.behind = false
+			s.floor = obj.GroupID
 		default:
 			return
 		}
 	}
+	if !s.fits(obj) {
+		s.behind = true
+		s.behindGroup = obj.GroupID
+		return
+	}
+	cost := objectCost(obj)
+	s.queuedBytes.Add(cost)
 	select {
 	case s.queue <- fwdItem{obj: obj}:
 	default:
+		s.queuedBytes.Add(-cost)
 		s.behind = true
 		s.behindGroup = obj.GroupID
+	}
+}
+
+// fits reports whether obj stays within the byte cap. An empty queue takes
+// any object, so one larger than the cap is not refused for ever; the queue
+// then holds at most the cap or that one object. Only dispatch adds to
+// queuedBytes, so room seen here is still there when the object is queued.
+func (s *subscriber) fits(obj *moqtransport.Object) bool {
+	queued := s.queuedBytes.Load()
+	return s.maxBytes <= 0 || queued == 0 || queued+objectCost(obj) <= s.maxBytes
+}
+
+// take accounts for an item the writer has taken off the queue.
+func (s *subscriber) take(item fwdItem) {
+	if item.obj != nil {
+		s.queuedBytes.Add(-objectCost(item.obj))
 	}
 }
 
@@ -87,10 +132,20 @@ func (s *subscriber) end(e publishEnd) {
 // cached newest group (the group-aligned join), then live from the queue. It
 // blocks until the subscription ends from either side; the caller holds the
 // track acquired.
+//
+// The subscriber attaches before the SUBSCRIBE_OK goes out. Its peer may
+// act on the answer at once, and an object dispatched between the answer and
+// the attach would reach neither the backlog nor the queue; a group that
+// started in that gap would leave the earlier group's remaining objects out
+// altogether. The queue holds what arrives while Accept runs.
 func (rt *relayTrack) serveSubscriber(r *moqtransport.SubscribeRequest) {
+	s := newSubscriber(nil, rt.h.QueueLen, rt.h.QueueBytes)
+	backlog, largest, ended := rt.attach(s)
+	defer rt.detach(s)
+
 	var opts []moqtransport.SubscribeOkOption
-	if largest, ok := rt.snapshotLargest(); ok {
-		opts = append(opts, moqtransport.WithLargestObject(largest))
+	if largest != nil {
+		opts = append(opts, moqtransport.WithLargestObject(*largest))
 	}
 	if props := rt.remote.TrackProperties(); len(props) > 0 {
 		opts = append(opts, moqtransport.WithTrackProperties(props))
@@ -106,13 +161,9 @@ func (rt *relayTrack) serveSubscriber(r *moqtransport.SubscribeRequest) {
 		if rerr := r.Reject(moqtransport.RequestErrorNotSupported, err.Error()); rerr != nil {
 			slog.Debug("failed to reject subscription", "error", rerr)
 		}
-		rt.release()
 		return
 	}
-
-	s := newSubscriber(subscription, rt.h.QueueLen)
-	backlog, ended := rt.attach(s)
-	defer rt.detach(s)
+	s.sub = subscription
 	slog.Info("forwarding subscription", "namespace", rt.namespace, "track", rt.track,
 		"backlogObjects", len(backlog))
 
@@ -146,9 +197,14 @@ func (rt *relayTrack) serveSubscriber(r *moqtransport.SubscribeRequest) {
 }
 
 func (s *subscriber) handle(item fwdItem) bool {
+	s.take(item)
 	if item.resync {
-		slog.Info("subscriber fell behind, resetting open subgroups")
-		s.resetAll(moqtransport.StreamErrorTooFarBehind)
+		// A subscriber that joined while the newest group was dropped from
+		// the cache resyncs too, with nothing open yet.
+		if len(s.open) > 0 {
+			slog.Info("subscriber fell behind, resetting open subgroups")
+			s.resetAll(moqtransport.StreamErrorTooFarBehind)
+		}
 		return true
 	}
 	return s.writeObject(item.obj)

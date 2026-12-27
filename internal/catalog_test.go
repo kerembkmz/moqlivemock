@@ -36,7 +36,7 @@ func TestCatalogGetTrackByName(t *testing.T) {
 
 func TestCatalogString(t *testing.T) {
 	cat := &Catalog{
-		Version: "draft-01",
+		Version: "draft-02",
 		Tracks: []Track{
 			{Name: "video", InitRef: "init-video"},
 			{Name: "audio", InitRef: "init-audio"},
@@ -65,7 +65,51 @@ func TestCatalogString(t *testing.T) {
 }
 
 func TestCatalogStringEmpty(t *testing.T) {
-	cat := &Catalog{Version: "draft-01"}
+	cat := &Catalog{Version: "draft-02"}
 	s := cat.String()
-	assert.True(t, strings.Contains(s, `"version": "draft-01"`))
+	assert.True(t, strings.Contains(s, `"version": "draft-02"`))
+}
+
+func TestTrackPackagingMetadataValue(t *testing.T) {
+	cases := []struct {
+		metadata string
+		key      string
+		want     string
+		ok       bool
+	}{
+		{"version=0.4", "version", "0.4", true},
+		{"a=1;version=0.4;b=2", "version", "0.4", true},
+		{"version=0.4;version=0.5", "version", "0.4", true},
+		{"version=", "version", "", true},
+		{"Version=0.4", "version", "", false},
+		{"streamMapping=group", "version", "", false},
+		{"version", "version", "", false},
+		{"", "version", "", false},
+	}
+	for _, c := range cases {
+		tr := Track{PackagingMetadata: c.metadata}
+		got, ok := tr.PackagingMetadataValue(c.key)
+		assert.Equal(t, c.ok, ok, "%q", c.metadata)
+		assert.Equal(t, c.want, got, "%q", c.metadata)
+	}
+}
+
+func TestTrackLocmafPackagingVersion(t *testing.T) {
+	cases := []struct {
+		desc  string
+		track Track
+		want  string
+		ok    bool
+	}{
+		{"packagingMetadata", Track{PackagingMetadata: "version=0.4"}, "0.4", true},
+		{"packagingMetadata wins", Track{PackagingMetadata: "version=0.4", LocmafVersion: "0.3"}, "0.4", true},
+		{"no version key", Track{PackagingMetadata: "other=1", LocmafVersion: "0.3"}, "", false},
+		{"legacy locmafVersion", Track{LocmafVersion: "0.3"}, "0.3", true},
+		{"no version", Track{}, "", false},
+	}
+	for _, c := range cases {
+		got, ok := c.track.LocmafPackagingVersion()
+		assert.Equal(t, c.ok, ok, c.desc)
+		assert.Equal(t, c.want, got, c.desc)
+	}
 }

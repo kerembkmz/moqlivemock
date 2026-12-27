@@ -10,6 +10,8 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/Eyevinn/locmaf"
 	"github.com/Eyevinn/moqlivemock/internal"
@@ -38,11 +40,35 @@ type Handler struct {
 	// QlogFilter selects which qlog events reach Logfh; nil writes them all.
 	// Build one with qlogfilter.ParseClasses.
 	QlogFilter func(qlog.Event) bool
+	// Path and Authority are the PATH and AUTHORITY setup options, which a
+	// client sends over native QUIC when the URL it dialled has them
+	// (internal.RelayURL). Empty sends neither.
+	Path      string
+	Authority string
 
-	catalog    *internal.Catalog
+	// catalog is the catalog in effect and catalogGroup the Group of the
+	// catalog track it came from. A catalog is replaced, never changed in
+	// place, so one returned by currentCatalog can be read without the lock.
+	catalogMu    sync.Mutex
+	catalog      *internal.Catalog
+	catalogGroup uint64
+
 	mux        *CmafMux
 	cenc       *CENC
 	locWriters map[string]interface{ Write([]byte) error } // LOC output writers keyed by media type
+}
+
+// catalogSubscriberPriority is the subscriber priority of the catalog
+// subscription. draft-ietf-moq-msf-02 Section 5 asks for a higher one than
+// any other concurrent subscription; the media tracks keep the default, 128,
+// and lower numbers come first.
+const catalogSubscriberPriority = 0
+
+// currentCatalog returns the catalog in effect, or nil before the first.
+func (h *Handler) currentCatalog() *internal.Catalog {
+	h.catalogMu.Lock()
+	defer h.catalogMu.Unlock()
+	return h.catalog
 }
 
 // RunWithConn sets up the mux (if Outs["mux"] is set) and runs the subscriber
@@ -133,6 +159,8 @@ func (h *Handler) startSession(ctx context.Context, conn moqtransport.Connection
 	session := &moqtransport.Session{
 		PublishNamespaceHandler: h.getPublishNamespaceHandler(),
 		Implementation:          "Eyevinn/moqlivemock",
+		Path:                    h.Path,
+		Authority:               h.Authority,
 		Qlogger: qlogfilter.Wrap(qlog.NewQLOGHandler(h.Logfh, "MoQ QLOG", "MoQ QLOG",
 			conn.Perspective().String(), moqtransport.QlogSchema), h.QlogFilter),
 	}
@@ -179,35 +207,46 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 		}
 		return
 	}
-	videoTrack := ""
-	audioTrack := ""
-	subsTrack := ""
+	cat := h.currentCatalog()
+	if cat == nil {
+		slog.Error("no catalog to select tracks from")
+		if err := conn.CloseWithError(0, "no catalog"); err != nil {
+			slog.Error("failed to close connection", "error", err)
+		}
+		return
+	}
+	var videoTrack, audioTrack, subsTrack *internal.Track
 	isLOC := false
-	for i := range h.catalog.Tracks {
-		track := &h.catalog.Tracks[i]
+	for i := range cat.Tracks {
+		track := &cat.Tracks[i]
 		if track.Packaging == "loc" {
 			isLOC = true
 		}
 
 		// Resolve the init data the track references in the catalog
 		// InitDataList. Empty for LOC tracks (in-band config).
-		initData, _ := h.catalog.InitDataFor(track)
+		initData, _ := cat.InitDataFor(track)
 
 		var protectedMoov *mp4.MoovBox
 		if track.Packaging == "locmaf" {
-			// "locmaf" is LOCMAF v0.2, which ships uncompressed CMAF init
-			// in the catalog — no translation needed downstream, but we
-			// still need to extract the moov for CENC tracks so the
-			// decrypt pipeline can pick up the tenc defaults / KID.
-			if track.LocmafVersion != "" && track.LocmafVersion != locmaf.Version {
-				slog.Error("unsupported locmaf version", "version", track.LocmafVersion,
-					"supported", []string{locmaf.Version})
-				return
+			// A LOCMAF track ships uncompressed CMAF init in the catalog —
+			// no translation needed downstream, but we still need to
+			// extract the moov for CENC tracks so the decrypt pipeline can
+			// pick up the tenc defaults / KID.
+			//
+			// Only a track of the packaging version the locmaf module
+			// implements is usable, and one that signals no version must
+			// not be subscribed to. Skip any other, so that the catalog's
+			// other packagings of the same source stay selectable.
+			if v, ok := track.LocmafPackagingVersion(); !ok || v != locmaf.Version {
+				slog.Warn("skipping LOCMAF track of unsupported version", "track", track.Name,
+					"version", v, "supported", locmaf.Version)
+				continue
 			}
 			if len(track.ContentProtectionRefIDs) > 0 {
 				init, perr := parseCMAFInit(initData)
 				if perr != nil {
-					slog.Error("failed to parse v0.2 locmaf init", "error", perr)
+					slog.Error("failed to parse LOCMAF init", "error", perr)
 					return
 				}
 				protectedMoov = init.Moov
@@ -237,15 +276,15 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 		// Select video track
 		if track.Role == "video" {
 			if h.VideoName != "" {
-				if videoTrack == "" && strings.Contains(track.Name, h.VideoName) {
-					videoTrack = track.Name
+				if videoTrack == nil && strings.Contains(track.Name, h.VideoName) {
+					videoTrack = track
 					slog.Info("selected video track based on substring match", "trackName", track.Name, "substring", h.VideoName)
 				}
-			} else if videoTrack == "" {
-				videoTrack = track.Name
+			} else if videoTrack == nil {
+				videoTrack = track
 			}
 
-			if videoTrack == track.Name {
+			if videoTrack == track {
 				if track.Packaging == "loc" {
 					// LOC: set up AnnexB video writer
 					if h.Outs["video"] != nil {
@@ -275,15 +314,15 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 		// Select audio track
 		if track.Role == "audio" {
 			if h.AudioName != "" {
-				if audioTrack == "" && strings.Contains(track.Name, h.AudioName) {
-					audioTrack = track.Name
+				if audioTrack == nil && strings.Contains(track.Name, h.AudioName) {
+					audioTrack = track
 					slog.Info("selected audio track based on substring match", "trackName", track.Name, "substring", h.AudioName)
 				}
-			} else if audioTrack == "" {
-				audioTrack = track.Name
+			} else if audioTrack == nil {
+				audioTrack = track
 			}
 
-			if audioTrack == track.Name {
+			if audioTrack == track {
 				if track.Packaging == "loc" {
 					// LOC: set up audio writer based on codec
 					if h.Outs["audio"] != nil {
@@ -327,15 +366,15 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 		// Select subtitle track (wvtt or stpp codec)
 		if track.Role == "subtitle" {
 			if h.SubsName != "" {
-				if subsTrack == "" && strings.Contains(track.Name, h.SubsName) {
-					subsTrack = track.Name
+				if subsTrack == nil && strings.Contains(track.Name, h.SubsName) {
+					subsTrack = track
 					slog.Info("selected subtitle track based on substring match", "trackName", track.Name, "substring", h.SubsName)
 				}
-			} else if subsTrack == "" && h.Outs["subs"] != nil {
-				subsTrack = track.Name
+			} else if subsTrack == nil && h.Outs["subs"] != nil {
+				subsTrack = track
 			}
 
-			if subsTrack == track.Name && h.Outs["subs"] != nil {
+			if subsTrack == track && h.Outs["subs"] != nil {
 				err = unpackWrite(initData, h.Outs["subs"])
 				if err != nil {
 					slog.Error("failed to write subtitle init data", "error", err)
@@ -346,8 +385,8 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 	if isLOC {
 		slog.Info("catalog uses LOC packaging")
 	}
-	if videoTrack != "" {
-		_, err := h.subscribeAndRead(ctx, session, h.Namespace, videoTrack, "video")
+	if videoTrack != nil {
+		_, err := h.subscribeAndRead(ctx, session, cat, videoTrack, "video")
 		if err != nil {
 			slog.Error("failed to subscribe to video track", "error", err)
 			err = conn.CloseWithError(0, "internal error")
@@ -357,8 +396,8 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 			return
 		}
 	}
-	if audioTrack != "" {
-		_, err := h.subscribeAndRead(ctx, session, h.Namespace, audioTrack, "audio")
+	if audioTrack != nil {
+		_, err := h.subscribeAndRead(ctx, session, cat, audioTrack, "audio")
 		if err != nil {
 			slog.Error("failed to subscribe to audio track", "error", err)
 			err = conn.CloseWithError(0, "internal error")
@@ -368,8 +407,8 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 			return
 		}
 	}
-	if subsTrack != "" {
-		_, err := h.subscribeAndRead(ctx, session, h.Namespace, subsTrack, "subs")
+	if subsTrack != nil {
+		_, err := h.subscribeAndRead(ctx, session, cat, subsTrack, "subs")
 		if err != nil {
 			slog.Error("failed to subscribe to subtitle track", "error", err)
 			err = conn.CloseWithError(0, "internal error")
@@ -379,7 +418,7 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 			return
 		}
 	}
-	if audioTrack == "" && videoTrack == "" && subsTrack == "" {
+	if audioTrack == nil && videoTrack == nil && subsTrack == nil {
 		slog.Error("no matching tracks found")
 		err = conn.CloseWithError(0, "no matching tracks found")
 		if err != nil {
@@ -390,19 +429,56 @@ func (h *Handler) handle(ctx context.Context, conn moqtransport.Connection) {
 	<-ctx.Done()
 }
 
-// applyCatalog parses a catalog object payload, stores it as the current
-// catalog, logs it, and writes it to the "catalog" output if configured.
-func (h *Handler) applyCatalog(payload []byte, label string) error {
-	var cat internal.Catalog
-	if err := json.Unmarshal(payload, &cat); err != nil {
+// applyCatalogObject applies one Object of the catalog track
+// (draft-ietf-moq-msf-02 Section 5). An independent catalog replaces the
+// catalog in effect, and a delta update changes the one of its own Group.
+// An Object of a Group older than that of the catalog in effect is ignored,
+// as Section 5 requires. An Object that is invalid leaves the catalog in
+// effect as it was, and its error is returned.
+//
+// The catalog that results is logged and written to the "catalog" output,
+// if there is one.
+func (h *Handler) applyCatalogObject(group, object uint64, payload []byte, label string) error {
+	h.catalogMu.Lock()
+	cur, curGroup := h.catalog, h.catalogGroup
+	h.catalogMu.Unlock()
+	if cur != nil && group < curGroup {
+		slog.Debug("ignoring catalog object of an older group",
+			"groupID", group, "objectID", object, "catalogGroup", curGroup)
+		return nil
+	}
+	namespace := internal.NamespaceString(h.Namespace)
+	var next *internal.Catalog
+	var err error
+	if internal.IsDeltaUpdate(payload) {
+		if cur == nil || group != curGroup {
+			return fmt.Errorf("delta update at group %d object %d without the independent catalog of its group",
+				group, object)
+		}
+		next, err = cur.ApplyDelta(payload, namespace)
+	} else {
+		if object != 0 {
+			// Section 5 puts an independent catalog only at Object 0, but
+			// one needs nothing before it, so take it all the same.
+			slog.Warn("independent catalog after the start of its group", "groupID", group, "objectID", object)
+		}
+		next, err = internal.ParseCatalog(payload, namespace)
+	}
+	if err != nil {
 		return err
 	}
-	h.catalog = &cat
+	h.catalogMu.Lock()
+	h.catalog, h.catalogGroup = next, group
+	h.catalogMu.Unlock()
+
+	if next.IsComplete {
+		slog.Info("catalog marks the broadcast complete")
+	}
 	if slog.Default().Enabled(context.Background(), slog.LevelInfo) {
-		fmt.Fprintf(os.Stderr, "%s: %s\n", label, h.catalog.String())
+		fmt.Fprintf(os.Stderr, "%s: %s\n", label, next.String())
 	}
 	if w := h.Outs["catalog"]; w != nil {
-		indented, err := json.MarshalIndent(h.catalog, "", "  ")
+		indented, err := json.MarshalIndent(next, "", "  ")
 		if err != nil {
 			return err
 		}
@@ -422,68 +498,79 @@ func afterLocation(o *moqtransport.Object, loc moqtransport.Location) bool {
 	return o.ObjectID > loc.Object
 }
 
-// joiningCatalog retrieves the catalog the spec-recommended way (MSF draft-01
-// §5): a SUBSCRIBE with Filter Type Largest Object plus a relative Joining FETCH
-// (offset 0). The FETCH delivers the latest complete catalog (object 0 of the
-// current group) plus any deltas up to the live edge; the SUBSCRIBE then carries
-// subsequent updates. Objects at or before the subscription's largest location
-// are already covered by the FETCH and are skipped on the subscription, so this
-// also transparently dedupes a publisher that still replays object 0 on the
-// subscription.
+// catalogReader is where the catalog's current Group comes from when
+// joining: a FETCH response or a draft-22 fill. Both read the same way.
+type catalogReader interface {
+	ReadObject(ctx context.Context) (*moqtransport.FetchObject, error)
+	Close() error
+}
+
+// fillWait bounds the wait for a catalog fill. A relay that does not serve
+// fills may open no fill stream at all, and then nothing would end the wait.
+const fillWait = 3 * time.Second
+
+// joiningCatalog retrieves the catalog the spec-recommended way (MSF draft-02
+// §5): a SUBSCRIBE for what is published from now on, plus the current Group
+// up to the live edge. The latter is object 0 of the current group, the full
+// catalog, and any deltas after it. The SUBSCRIBE then carries subsequent
+// updates.
+//
+// Draft-18 asks for the current Group with a relative Joining FETCH (offset
+// 0). Draft-22 has no Joining FETCH: the SUBSCRIBE starts at the Next Object
+// and carries a fill of the current Group (draft-22 Section 3.5), which
+// arrives on a stream of its own. A fill that fails, or does not come, is
+// replaced by a standalone FETCH of the same Group.
+//
+// Objects at or before the subscription's largest location are already
+// covered by the FETCH or fill and are skipped on the subscription, which
+// also dedupes a publisher that replays object 0 there.
 func (h *Handler) joiningCatalog(ctx context.Context, s *moqtransport.Session, namespace []string) error {
-	rs, err := s.Subscribe(ctx, namespace, h.CatalogTrack)
+	draft18 := s.Version() == moqtransport.Version18
+	opts := []moqtransport.SubscribeOption{moqtransport.WithSubscriberPriority(catalogSubscriberPriority)}
+	if !draft18 {
+		opts = append(opts, moqtransport.WithFilter(moqtransport.NextObject()),
+			moqtransport.WithFill(moqtransport.FillRange(moqtransport.RelativeStart(1))))
+	}
+	rs, err := s.Subscribe(ctx, namespace, h.CatalogTrack, opts...)
 	if err != nil {
 		return err
 	}
 	largest, hasLargest := rs.LargestObject()
 	if !hasLargest {
 		_ = rs.Close()
-		return fmt.Errorf("catalog subscription reported no content; cannot perform joining fetch")
+		return fmt.Errorf("catalog subscription reported no content; cannot join it")
 	}
 
-	// Relative joining FETCH, offset 0. The namespace and track are the
-	// subscription's: naming it is the whole point, and the publisher derives
-	// the range from its Joining Location so the fetch and the subscription
-	// are contiguous.
-	rt, err := s.FetchRelative(ctx, rs, 0)
+	var applied int
+	if draft18 {
+		// The namespace and track are the subscription's: naming it is the
+		// whole point, and the publisher derives the range from its Joining
+		// Location so the fetch and the subscription are contiguous.
+		var fs *moqtransport.FetchStream
+		if fs, err = s.FetchRelative(ctx, rs, 0); err == nil {
+			applied, err = h.readCatalogGroup(ctx, fs, "joining fetch")
+		}
+	} else {
+		fillCtx, cancel := context.WithTimeout(ctx, fillWait)
+		applied, err = h.readCatalogGroup(fillCtx, rs.Fill(), "fill")
+		cancel()
+		if err != nil || applied == 0 {
+			slog.Warn("catalog fill brought no catalog, fetching its group instead",
+				"error", err, "group", largest.Group)
+			var fs *moqtransport.FetchStream
+			fs, err = s.Fetch(ctx, namespace, h.CatalogTrack,
+				moqtransport.AbsoluteRange(moqtransport.Location{Group: largest.Group}, largest))
+			if err == nil {
+				applied, err = h.readCatalogGroup(ctx, fs, "fetch")
+			}
+		}
+	}
+	if err == nil && applied == 0 {
+		err = fmt.Errorf("the catalog's current group holds no catalog")
+	}
 	if err != nil {
 		_ = rs.Close()
 		return err
-	}
-
-	// Drain the fetch to its end. Object 0 of the group is the full catalog and
-	// anything after it is a delta; draining used to be impossible because
-	// there was no fetch-complete signal to stop on, so only the first object
-	// was read. ErrFetchComplete is that signal.
-	applied := 0
-	for {
-		o, rerr := rt.ReadObject(ctx)
-		if rerr != nil {
-			if !errors.Is(rerr, moqtransport.ErrFetchComplete) {
-				_ = rt.Close()
-				_ = rs.Close()
-				return fmt.Errorf("joining fetch: reading catalog: %w", rerr)
-			}
-			break
-		}
-		if o.EndOfRange != 0 {
-			// A gap the publisher chose to mark rather than fill.
-			slog.Debug("joining fetch reported a gap", "upTo", o.GroupID, "object", o.ObjectID)
-			continue
-		}
-		if aerr := h.applyCatalog(o.Payload, "catalog (joining fetch)"); aerr != nil {
-			_ = rt.Close()
-			_ = rs.Close()
-			return aerr
-		}
-		applied++
-		slog.Info("fetched catalog via joining fetch",
-			"groupID", o.GroupID, "objectID", o.ObjectID, "payloadLength", len(o.Payload))
-	}
-	_ = rt.Close()
-	if applied == 0 {
-		_ = rs.Close()
-		return fmt.Errorf("joining fetch returned no catalog objects")
 	}
 
 	// Continue reading catalog updates on the subscription, skipping anything
@@ -503,7 +590,7 @@ func (h *Handler) joiningCatalog(ctx context.Context, s *moqtransport.Session, n
 					"groupID", o.GroupID, "objectID", o.ObjectID)
 				continue
 			}
-			if aerr := h.applyCatalog(o.Payload, "catalog update"); aerr != nil {
+			if aerr := h.applyCatalogObject(o.GroupID, o.ObjectID, o.Payload, "catalog update"); aerr != nil {
 				slog.Error("failed to apply catalog update", "error", aerr)
 				continue
 			}
@@ -514,8 +601,37 @@ func (h *Handler) joiningCatalog(ctx context.Context, s *moqtransport.Session, n
 	return nil
 }
 
+// readCatalogGroup drains a FETCH response or fill, applying each catalog
+// Object in turn: object 0 of a group is the full catalog and anything after
+// it a delta. It closes r, and reports how many it applied.
+func (h *Handler) readCatalogGroup(ctx context.Context, r catalogReader, via string) (int, error) {
+	defer func() { _ = r.Close() }()
+	applied := 0
+	for {
+		o, err := r.ReadObject(ctx)
+		if errors.Is(err, moqtransport.ErrFetchComplete) {
+			return applied, nil
+		}
+		if err != nil {
+			return applied, fmt.Errorf("%s: reading catalog: %w", via, err)
+		}
+		if o.EndOfRange != 0 {
+			// A gap the publisher chose to mark rather than fill.
+			slog.Debug("catalog "+via+" reported a gap", "upTo", o.GroupID, "object", o.ObjectID)
+			continue
+		}
+		if err := h.applyCatalogObject(o.GroupID, o.ObjectID, o.Payload, "catalog ("+via+")"); err != nil {
+			return applied, err
+		}
+		applied++
+		slog.Info("fetched catalog via "+via,
+			"groupID", o.GroupID, "objectID", o.ObjectID, "payloadLength", len(o.Payload))
+	}
+}
+
 func (h *Handler) subscribeToCatalog(ctx context.Context, s *moqtransport.Session, namespace []string) error {
-	rs, err := s.Subscribe(ctx, namespace, h.CatalogTrack)
+	rs, err := s.Subscribe(ctx, namespace, h.CatalogTrack,
+		moqtransport.WithSubscriberPriority(catalogSubscriberPriority))
 	if err != nil {
 		return err
 	}
@@ -523,7 +639,7 @@ func (h *Handler) subscribeToCatalog(ctx context.Context, s *moqtransport.Sessio
 	if err != nil {
 		rs.Close()
 		if err == io.EOF {
-			return nil
+			return fmt.Errorf("catalog subscription ended before a catalog")
 		}
 		return err
 	}
@@ -534,9 +650,8 @@ func (h *Handler) subscribeToCatalog(ctx context.Context, s *moqtransport.Sessio
 		"payloadLength", len(o.Payload),
 	)
 	slog.Debug("raw catalog payload", "data", string(o.Payload))
-	err = json.Unmarshal(o.Payload, &h.catalog)
-	if err != nil {
-		slog.Warn("failed to parse catalog as CMSF, dumping raw", "error", err, "raw", string(o.Payload))
+	if err := h.applyCatalogObject(o.GroupID, o.ObjectID, o.Payload, "catalog"); err != nil {
+		slog.Warn("failed to parse catalog, dumping raw", "error", err, "raw", string(o.Payload))
 		rs.Close()
 		// Still write raw catalog to output
 		if h.Outs["catalog"] != nil {
@@ -544,24 +659,6 @@ func (h *Handler) subscribeToCatalog(ctx context.Context, s *moqtransport.Sessio
 			_, _ = h.Outs["catalog"].Write([]byte("\n"))
 		}
 		return err
-	}
-	if slog.Default().Enabled(context.Background(), slog.LevelInfo) {
-		fmt.Fprintf(os.Stderr, "catalog: %s\n", h.catalog.String())
-	}
-	if h.Outs["catalog"] != nil {
-		indented, err := json.MarshalIndent(h.catalog, "", "  ")
-		if err != nil {
-			slog.Error("failed to marshal catalog", "error", err)
-		} else {
-			_, err = h.Outs["catalog"].Write(indented)
-			if err != nil {
-				slog.Error("failed to write catalog", "error", err)
-			}
-			_, err = h.Outs["catalog"].Write([]byte("\n"))
-			if err != nil {
-				slog.Error("failed to write catalog newline", "error", err)
-			}
-		}
 	}
 
 	// Continue reading catalog updates in background
@@ -575,36 +672,15 @@ func (h *Handler) subscribeToCatalog(ctx context.Context, s *moqtransport.Sessio
 				}
 				return
 			}
-			var cat internal.Catalog
-			err = json.Unmarshal(o.Payload, &cat)
-			if err != nil {
-				slog.Error("failed to unmarshal catalog update", "error", err)
+			if err := h.applyCatalogObject(o.GroupID, o.ObjectID, o.Payload, "catalog update"); err != nil {
+				slog.Error("failed to apply catalog update", "error", err)
 				continue
 			}
-			h.catalog = &cat
 			slog.Info("received catalog update",
 				"groupID", o.GroupID,
 				"subGroupID", o.SubgroupID,
 				"payloadLength", len(o.Payload),
 			)
-			if slog.Default().Enabled(context.Background(), slog.LevelInfo) {
-				fmt.Fprintf(os.Stderr, "catalog update: %s\n", h.catalog.String())
-			}
-			if h.Outs["catalog"] != nil {
-				indented, err := json.MarshalIndent(&cat, "", "  ")
-				if err != nil {
-					slog.Error("failed to marshal catalog update", "error", err)
-				} else {
-					_, err = h.Outs["catalog"].Write(indented)
-					if err != nil {
-						slog.Error("failed to write catalog update", "error", err)
-					}
-					_, err = h.Outs["catalog"].Write([]byte("\n"))
-					if err != nil {
-						slog.Error("failed to write catalog update newline", "error", err)
-					}
-				}
-			}
 		}
 	}()
 
@@ -612,12 +688,11 @@ func (h *Handler) subscribeToCatalog(ctx context.Context, s *moqtransport.Sessio
 }
 
 func (h *Handler) fetchCatalog(ctx context.Context, s *moqtransport.Session, namespace []string) error {
-	// The catalog is one object at {0, 0}. A standalone FETCH names its range
-	// explicitly, and an End Location whose Object is 0 asks for the whole of
-	// that group.
+	// The catalog is one object at {0, 0}. A standalone FETCH for it names
+	// that Location as both ends of the range, which is inclusive.
+	catalogLocation := moqtransport.Location{Group: 0, Object: 0}
 	rt, err := s.Fetch(ctx, namespace, h.CatalogTrack,
-		moqtransport.Location{Group: 0, Object: 0},
-		moqtransport.Location{Group: 0, Object: 0})
+		moqtransport.AbsoluteRange(catalogLocation, catalogLocation))
 	if err != nil {
 		return err
 	}
@@ -630,8 +705,7 @@ func (h *Handler) fetchCatalog(ctx context.Context, s *moqtransport.Session, nam
 		}
 		return err
 	}
-
-	if err := json.Unmarshal(o.Payload, &h.catalog); err != nil {
+	if err := h.applyCatalogObject(o.GroupID, o.ObjectID, o.Payload, "catalog"); err != nil {
 		return err
 	}
 	slog.Info("fetched catalog",
@@ -639,43 +713,31 @@ func (h *Handler) fetchCatalog(ctx context.Context, s *moqtransport.Session, nam
 		"subGroupID", o.SubgroupID,
 		"payloadLength", len(o.Payload),
 	)
-	if slog.Default().Enabled(context.Background(), slog.LevelInfo) {
-		fmt.Fprintf(os.Stderr, "catalog: %s\n", h.catalog.String())
-	}
-	if h.Outs["catalog"] != nil {
-		indented, err := json.MarshalIndent(h.catalog, "", "  ")
-		if err != nil {
-			slog.Error("failed to marshal catalog", "error", err)
-		} else {
-			_, err = h.Outs["catalog"].Write(indented)
-			if err != nil {
-				slog.Error("failed to write catalog", "error", err)
-			}
-			_, err = h.Outs["catalog"].Write([]byte("\n"))
-			if err != nil {
-				slog.Error("failed to write catalog newline", "error", err)
-			}
-		}
-	}
 	return nil
 }
 
-func (h *Handler) subscribeAndRead(ctx context.Context, s *moqtransport.Session, namespace []string,
-	trackname, mediaType string) (close func() error, err error) {
-	rs, err := s.Subscribe(ctx, namespace, trackname)
-	if err != nil {
-		return nil, err
+// trackNamespace is the namespace to subscribe to a catalog track under: its
+// own namespace if it declares one, which replaces the catalog's
+// (draft-ietf-moq-msf-02 Section 5.2.2), and the catalog's otherwise.
+func (h *Handler) trackNamespace(track *internal.Track) []string {
+	if track.Namespace != "" {
+		return internal.NamespaceTuple(track.Namespace)
 	}
-	track := h.catalog.GetTrackByName(trackname)
-	if track == nil {
-		return nil, fmt.Errorf("track %s not found", trackname)
-	}
+	return h.Namespace
+}
+
+// subscribeAndRead subscribes to a track of catalog cat and writes what it
+// carries to the outputs of mediaType until the subscription ends.
+func (h *Handler) subscribeAndRead(ctx context.Context, s *moqtransport.Session, cat *internal.Catalog,
+	track *internal.Track, mediaType string) (close func() error, err error) {
+	trackname := track.Name
+	namespace := h.trackNamespace(track)
 	var moov *mp4.MoovBox
 	if track.Packaging == "locmaf" {
 		if h.cenc != nil && h.cenc.ProtectedMoov != nil && h.cenc.ProtectedMoov[trackname] != nil {
 			moov = h.cenc.ProtectedMoov[trackname]
 		} else {
-			initData, _ := h.catalog.InitDataFor(track)
+			initData, _ := cat.InitDataFor(track)
 			init, err := parseCMAFInit(initData)
 			if err != nil {
 				return nil, fmt.Errorf("failed to parse init data for track %s: %w", trackname, err)
@@ -683,11 +745,126 @@ func (h *Handler) subscribeAndRead(ctx context.Context, s *moqtransport.Session,
 			moov = init.Moov
 		}
 	}
+	var order *objectOrder
+	if track.Packaging == "loc" {
+		// A LOC track may come one Subgroup per Object, and either way its
+		// Groups come on streams of their own: put its Objects back in order.
+		mapping, ok := track.PackagingMetadataValue("streamMapping")
+		if !ok {
+			mapping = "group"
+		}
+		slog.Info("LOC track", "track", trackname, "streamMapping", mapping)
+		order = newObjectOrder(locReorderWindow)
+	}
+	rs, err := s.Subscribe(ctx, namespace, trackname)
+	if err != nil {
+		return nil, err
+	}
+
+	locmafGroups := newLocmafStates(locmafGroupStates)
+	// undecodableGroup is the last group a LOCMAF Object failed to decode
+	// in, so that its failures are reported once.
+	var undecodableGroup uint64
+	hasUndecodable := false
+	handleObject := func(o *moqtransport.Object) error {
+		locTsUs, hasLOCTs := locTimestampMicros(o.Properties)
+		if o.ObjectID == 0 {
+			attrs := []any{
+				"track", trackname,
+				"groupID", o.GroupID,
+				"subGroupID", o.SubgroupID,
+				"payloadLength", len(o.Payload),
+			}
+			if hasLOCTs {
+				attrs = append(attrs, "locTimestampUs", locTsUs)
+			}
+			slog.Info("group start", attrs...)
+		} else {
+			attrs := []any{
+				"track", trackname,
+				"objectID", o.ObjectID,
+				"groupID", o.GroupID,
+				"subGroupID", o.SubgroupID,
+				"payloadLength", len(o.Payload),
+			}
+			if hasLOCTs {
+				attrs = append(attrs, "locTimestampUs", locTsUs)
+			}
+			slog.Debug("object", attrs...)
+		}
+
+		var err error
+		if track.Packaging == "locmaf" {
+			o.Payload, err = decompressLocmafObject(o.Payload, moov, locmafGroups.get(o.GroupID, o.ObjectID))
+			if err != nil {
+				// The group's state is now empty, so its delta headers fail
+				// until a full header comes. Skip them, rather than end
+				// the track: a subscription that starts within a group,
+				// or a group whose state was dropped, recovers at the next
+				// full header.
+				if !hasUndecodable || o.GroupID != undecodableGroup {
+					slog.Warn("skipping LOCMAF objects that cannot be decoded", "track", trackname,
+						"groupID", o.GroupID, "objectID", o.ObjectID, "error", err)
+					undecodableGroup, hasUndecodable = o.GroupID, true
+				} else {
+					slog.Debug("skipping LOCMAF object that cannot be decoded", "track", trackname,
+						"groupID", o.GroupID, "objectID", o.ObjectID, "error", err)
+				}
+				return nil
+			}
+			if o.Payload == nil {
+				return nil
+			}
+		}
+
+		if h.cenc != nil {
+			o.Payload, err = h.decryptPayload(o.Payload, trackname)
+			if err != nil {
+				return fmt.Errorf("failed to decrypt payload: %w", err)
+			}
+		}
+
+		// Route through LOC writers if available, otherwise CMAF path
+		if lw, ok := h.locWriters[mediaType]; ok {
+			if err := lw.Write(o.Payload); err != nil {
+				return fmt.Errorf("failed to write LOC sample: %w", err)
+			}
+			return nil
+		}
+		if h.mux != nil {
+			if err := h.mux.MuxSample(o.Payload, mediaType); err != nil {
+				return fmt.Errorf("failed to mux sample: %w", err)
+			}
+		}
+		if h.Outs[mediaType] != nil {
+			if _, err := h.Outs[mediaType].Write(o.Payload); err != nil {
+				return fmt.Errorf("failed to write sample: %w", err)
+			}
+		}
+		return nil
+	}
+	// handleAll hands on objects in turn, and reports whether to go on.
+	handleAll := func(objects []*moqtransport.Object) bool {
+		for _, o := range objects {
+			if err := handleObject(o); err != nil {
+				slog.Error("stopped reading track", "track", trackname, "error", err)
+				return false
+			}
+		}
+		return true
+	}
+
 	go func() {
-		locmafState := locmaf.NewState()
 		for {
 			o, err := rs.ReadObject(ctx)
 			if err != nil {
+				if order != nil {
+					handleAll(order.flush())
+					if order.late > 0 || order.skipped > 0 {
+						slog.Info("LOC objects out of order", "track", trackname,
+							"droppedLate", order.late, "gapsSkipped", order.skipped)
+					}
+				}
 				// A subscription ending is worth saying out loud. draft-18
 				// gives the reason a name: PUBLISH_DONE if the publisher
 				// finished, and the request's context cause otherwise.
@@ -699,78 +876,21 @@ func (h *Handler) subscribeAndRead(ctx context.Context, s *moqtransport.Session,
 				slog.Info("subscription ended", "track", trackname, "error", err)
 				return
 			}
-			locTsUs, hasLOCTs := locTimestampMicros(o.Properties)
-			if o.ObjectID == 0 {
-				locmafState = locmaf.NewState()
-				attrs := []any{
-					"track", trackname,
-					"groupID", o.GroupID,
-					"subGroupID", o.SubgroupID,
-					"payloadLength", len(o.Payload),
+			due := []*moqtransport.Object{o}
+			if order != nil {
+				late, skipped := order.late, order.skipped
+				due = order.push(o)
+				if order.late > late {
+					slog.Debug("dropped LOC object that came after its place", "track", trackname,
+						"groupID", o.GroupID, "objectID", o.ObjectID)
 				}
-				if hasLOCTs {
-					attrs = append(attrs, "locTimestampUs", locTsUs)
-				}
-				slog.Info("group start", attrs...)
-			} else {
-				attrs := []any{
-					"track", trackname,
-					"objectID", o.ObjectID,
-					"groupID", o.GroupID,
-					"subGroupID", o.SubgroupID,
-					"payloadLength", len(o.Payload),
-				}
-				if hasLOCTs {
-					attrs = append(attrs, "locTimestampUs", locTsUs)
-				}
-				slog.Debug("object", attrs...)
-			}
-
-			if track.Packaging == "locmaf" {
-				o.Payload, err = decompressLocmafObject(o.Payload, moov, locmafState)
-				if err != nil {
-					slog.Error("failed to decompress locmaf object",
-						"track", trackname,
-						"groupID", o.GroupID,
-						"objectID", o.ObjectID,
-						"error", err)
-					return
-				}
-				if o.Payload == nil {
-					continue
+				if order.skipped > skipped {
+					slog.Warn("gave up on missing LOC objects", "track", trackname,
+						"gaps", order.skipped-skipped)
 				}
 			}
-
-			if h.cenc != nil {
-				o.Payload, err = h.decryptPayload(o.Payload, trackname)
-				if err != nil {
-					slog.Error("failed to decrypt payload", "error", err)
-					return
-				}
-			}
-
-			// Route through LOC writers if available, otherwise CMAF path
-			if lw, ok := h.locWriters[mediaType]; ok {
-				err = lw.Write(o.Payload)
-				if err != nil {
-					slog.Error("failed to write LOC sample", "error", err)
-					return
-				}
-			} else {
-				if h.mux != nil {
-					err = h.mux.MuxSample(o.Payload, mediaType)
-					if err != nil {
-						slog.Error("failed to mux sample", "error", err)
-						return
-					}
-				}
-				if h.Outs[mediaType] != nil {
-					_, err = h.Outs[mediaType].Write(o.Payload)
-					if err != nil {
-						slog.Error("failed to write sample", "error", err)
-						return
-					}
-				}
+			if !handleAll(due) {
+				return
 			}
 		}
 	}()

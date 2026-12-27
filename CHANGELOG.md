@@ -7,16 +7,186 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
+## [0.20.1] - 2026-12-01
 
-- AV1 spatial SVC over LOC: each spatial layer is published as its own track
-  (`video/s0`, `video/s1`, ...), with `spatialId` and `depends` in the catalog and
-  a Video Frame Marking property on every object. New test asset `testsvc`.
+mlmpub signals ClearKey (ECCP) with the DASH-IF Clear Key system ID: pair it with
+warp-player v0.18.1, as v0.18.0 does not play its ECCP namespaces. CMSF catalogs no
+longer signal an empty `certURL`, and mlmsub reads ClearKey entries with either ID.
+
+### Changed
+
+- mlmpub signals ClearKey (ECCP) with the DASH-IF Clear Key system ID `e2719d58-…` instead of the W3C Common
+  SystemID `1077efec-…`, which stays in the `pssh` box. Pair it with warp-player v0.18.1, which accepts both IDs.
 
 ### Fixed
 
-- AV1 keyframes that start with a temporal delimiter got a second sequence header
-  prepended over LOC. The check for one looked only at the first OBU.
+- mlmpub's CMSF catalogs leave out `certURL` (and `laURL`) for a DRM system that has none, instead of
+  signaling an empty `{}` that is not a valid URL object.
+- mlmsub accepts both ClearKey system IDs, and finds a track's ClearKey entry by `refID` rather than by position.
+
+## [0.20.0] - 2026-12-01
+
+mlmpub's catalogs follow MSF draft-02 and LOCMAF packaging version 0.4, which a player
+has to read: pair it with warp-player v0.18.0, as v0.17.0 rejects them. mlmsub receives
+draft-02 catalogs, delta updates and LOC tracks in either stream mapping, and CMSF Opus
+now plays in browsers.
+
+### Changed
+
+- MSF and CMSF catalogs follow [MSF draft-02][msf-02] and signal `"version": "draft-02"`.
+  A player that accepts only `draft-01` catalogs rejects them.
+- mlmsub reads only `draft-02` and `draft-01` catalogs, applies delta updates (with draft-02's `update`), subscribes
+  to a track under its own `namespace`, and puts LOC objects back in order for draft-02's `object` stream mapping.
+- LOCMAF packaging version 0.4 (locmaf v0.3.0, draft-einarsson-moq-locmaf-02): `locmaf` tracks signal it as
+  `"packagingMetadata": "version=0.4"` instead of `locmafVersion`, and carry the `mfhd` sequence number.
+- mp4ff v0.64.0.
+- mlmsub skips a `locmaf` track of another version, or one without a version, instead of ending the session.
+
+### Fixed
+
+- CMSF catalogs give Opus tracks the codecs string `opus`, not the sample entry type `Opus`, which browsers
+  refuse for an MSE SourceBuffer.
+- mlmsub decodes each LOCMAF object against the state of its own group, so groups that interleave on arrival
+  decode right, and it skips an object it cannot decode instead of ending the track.
+- mlmrel caps each subscriber's queue in bytes too (`-queue-mib`, default 16), so large
+  objects cannot pile up for a slow subscriber; one that falls further behind skips to the next group.
+
+## [0.19.1] - 2026-11-13
+
+mlmrel caps the memory its group cache holds and no longer loses Objects for a
+subscriber accepted just as a group starts. On moqtransport v0.15.2, a publisher can
+no longer crash a receiver with one Object header.
+
+### Fixed
+
+- mlmrel caps its cache per track (`-cache-mib`, default 64) and in total
+  (`-cache-total-mib`, default 512), so a group that never ends cannot exhaust memory (#172).
+- mlmrel forwards everything after its SUBSCRIBE_OK to a new subscriber. One accepted
+  just as a group started could miss the rest of the group before.
+- A publisher could crash mlmrel, mlmsub or mlmtest with one Object header declaring a huge
+  length, and a peer could grow mlmpub's or mlmrel's memory by skipping a Request ID (#173).
+  Fixed by moqtransport v0.15.2.
+
+## [0.19.0] - 2026-11-05
+
+mlmpub marks every LOC video object with the Video Frame Marking property. On
+moqtransport v0.15.1, every subscription gets a Track Alias of its own, so mlmpub
+and mlmrel no longer mix up the Objects of two subscriptions to one track.
+
+### Added
+
+- mlmpub puts the LOC Video Frame Marking property (0x09) on every LOC video
+  object, so receivers can find the key frames without parsing the bitstream.
+
+### Changed
+
+- Bumped `golang.org/x/net` v0.62.0, `golang.org/x/crypto` v0.58.0 and
+  `golang.org/x/text` v0.43.0 (11 advisories, none reachable from moqlivemock).
+
+### Fixed
+
+- mlmpub and mlmrel gave two subscriptions to one track on a session the same
+  Track Alias, so Objects reached the wrong subscription or were lost. Fixed by
+  moqtransport v0.15.1.
+
+## [0.18.0] - 2026-11-02
+
+mlmpub, mlmsub, mlmtest and mlmrel speak MOQT draft-22 alongside draft-18, on
+moqtransport v0.15.0, and on draft-22 the catalog is joined with a fill. mlmrel
+routes requests for a namespace under an announced one, and keeps a namespace
+that several publishers announce until the last of them withdraws it.
+
+### Added
+
+- MOQT draft-22 alongside draft-18, on moqtransport v0.15.0. mlmsub and mlmtest
+  offer both and pin one with `-draft`/`DRAFT`, which now also takes `draft-22`.
+- On draft-22, mlmsub joins the catalog with a fill instead of a joining FETCH;
+  mlmpub serves catalog fills and mlmrel serves fills from its cache or upstream.
+
+### Fixed
+
+- mlmrel rejected a SUBSCRIBE or FETCH whose namespace extends an announced one.
+  It now routes it to the publisher of the longest announced prefix.
+- mlmrel dropped a namespace announced by two publishers when one of them
+  withdrew it. The namespace now lasts until its last publisher leaves.
+- mlmtest withdraws its namespace before closing a publisher session, so a
+  relay that notices a closed session late, such as imquic, does not refuse the
+  next test case's announcement.
+
+## [0.17.0] - 2026-10-22
+
+mlmtest, mlmsub and mlmrel now reach relays that route on the path, such as
+cdn.moq.dev, over both native QUIC and WebTransport, and a relay that refuses a
+session is reported at once with its reason. mlmpub generates media in less than
+half the time, and encrypted AV1 tracks leave the right bytes in the clear. The
+paint-model subtitle init segments gain a `ttma` box, and mlmsub `-addr` accepts
+`moqt://` URLs.
+
+### Changed
+
+- mlmpub generates CMAF and LOCMAF media in less than half the time, with about
+  a sixth of the allocations.
+- mp4ff v0.60.0. The paint-model `stpc` and `wvtc` sample entries now carry a
+  `ttma` box with a 5 s maximum period of activation.
+
+### Fixed
+
+- Encrypted AV1 tracks left the wrong bytes in the clear. Each MoQ group is now
+  encrypted as one sequence, and av1C holds the keyframes' sequence header.
+- mlmsub and mlmrel could not open a WebTransport session to any public relay
+  (moq-rs, cdn.moq.dev, Cloudflare, moxygen) because the client sent the draft-15
+  `webtransport-h3` token; they now send the legacy token those relays accept.
+  The webtransport-go fork is rebased onto upstream v0.13.0.
+- mlmpub kept a subscriber's session after its connection closed, and mlmtest
+  reported a relay that refused the session as a timeout. moqtransport v0.14.1.
+- mlmtest, mlmsub `-addr` and mlmrel `-upstream` now send a `moqt://` URL's path
+  and authority in SETUP, which cdn.moq.dev requires; mlmsub accepts `moqt://`
+  URLs, and mlmtest uses WebTransport for `https://` ones.
+
+## [0.16.1] - 2026-09-30
+
+Safari has not been able to play from mlmpub since v0.13.0: the WebTransport
+server did not advertise the stream and data limits that Safari enforces, so
+the player stalled before the MoQ SETUP. Nothing else changed, so this is a
+straight upgrade from v0.16.0.
+
+### Fixed
+
+- Safari could open no WebTransport stream to mlmpub or mlmrel, so MOQ Player
+  stalled before the MoQ SETUP. The server now advertises its stream and data
+  limits.
+
+## [0.16.0] - 2026-09-29
+
+Subtitles reach the player with the latency of the picture they belong to, and
+over raw QUIC the catalog, audio and subtitles go ahead of video when the link
+is short. A subtitle group now holds one object per video object rather than
+one per second, and each subtitle format has its own altGroup. Go 1.26 is now
+required.
+
+### Added
+
+- Experimental paint-model subtitle tracks `subs_stpc_{lang}` and
+  `subs_wvtc_{lang}` (`-subsstpc`, `-subswvtc`, `-subsstpcbody`), off by default.
+- A `_locmaf` variant and a measured catalog `bitrate` for every subtitle track.
+
+### Changed
+
+- mlmpub and mlmrel schedule raw-QUIC streams by publisher priority: catalog 0,
+  audio and subtitles 64, video 128 (all were 128).
+- quic-go v0.62.0 and moqtransport v0.14.0, for stream priorities. Go 1.26 is
+  now required, also in the mlmrel and mlmtest images.
+- mp4ff v0.57.0.
+- Subtitle groups carry one CMAF chunk per video object, each sent when its
+  interval ends, instead of one object per second. Each format has its own
+  altGroup.
+- `-version` shows the version Go embeds from the git tag and commit, also in
+  the Docker images; `internal/version.go` and the Makefile `-ldflags` are gone.
+
+### Fixed
+
+- `make build` skipped a program whose name matched a stray binary in the
+  repository root: the program targets were not phony.
 
 ## [0.15.1] - 2026-09-21
 
@@ -790,7 +960,15 @@ Full [MOQ Transport draft-14][moqt-d14] compliance release.
 
 - initial version of the repo
 
-[Unreleased]: https://github.com/Eyevinn/moqlivemock/compare/v0.15.1...HEAD
+[Unreleased]: https://github.com/Eyevinn/moqlivemock/compare/v0.20.1...HEAD
+[0.20.1]: https://github.com/Eyevinn/moqlivemock/compare/v0.20.0...v0.20.1
+[0.20.0]: https://github.com/Eyevinn/moqlivemock/compare/v0.19.1...v0.20.0
+[0.19.1]: https://github.com/Eyevinn/moqlivemock/compare/v0.19.0...v0.19.1
+[0.19.0]: https://github.com/Eyevinn/moqlivemock/compare/v0.18.0...v0.19.0
+[0.18.0]: https://github.com/Eyevinn/moqlivemock/compare/v0.17.0...v0.18.0
+[0.17.0]: https://github.com/Eyevinn/moqlivemock/compare/v0.16.1...v0.17.0
+[0.16.1]: https://github.com/Eyevinn/moqlivemock/compare/v0.16.0...v0.16.1
+[0.16.0]: https://github.com/Eyevinn/moqlivemock/compare/v0.15.1...v0.16.0
 [0.15.1]: https://github.com/Eyevinn/moqlivemock/compare/v0.15.0...v0.15.1
 [0.15.0]: https://github.com/Eyevinn/moqlivemock/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/Eyevinn/moqlivemock/compare/v0.13.0...v0.14.0
@@ -813,6 +991,7 @@ Full [MOQ Transport draft-14][moqt-d14] compliance release.
 [catalog]: https://moq-wg.github.io/warp-streaming-format/draft-ietf-moq-warp.html
 [msf-00]: https://datatracker.ietf.org/doc/draft-ietf-moq-msf/00/
 [msf-01]: https://datatracker.ietf.org/doc/draft-ietf-moq-msf/01/
+[msf-02]: https://datatracker.ietf.org/doc/draft-ietf-moq-msf/02/
 [loc]: https://datatracker.ietf.org/doc/html/draft-mzanaty-moq-loc
 [loc-04]: https://datatracker.ietf.org/doc/draft-ietf-moq-loc/04/
 [moq-mi]: https://datatracker.ietf.org/doc/html/draft-cenzano-moq-media-interop

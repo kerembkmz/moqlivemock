@@ -34,8 +34,13 @@ const (
 	// object header carrying a single LOC frame: same MoQ object framing as
 	// CMAF plus the LOC Timestamp extension property (1 byte property ID +
 	// vi64 µs-since-epoch ≈ 9 bytes). draft-ietf-moq-transport-16 +
-	// draft-ietf-moq-loc-03 §2.3.1.1.
+	// draft-ietf-moq-loc-05 §2.3.1.1.
 	locObjectOverheadBytes = cmafObjectOverheadBytes + 9
+
+	// locVideoFrameMarkingBytes is the LOC Video Frame Marking property on
+	// every video object: Type, Length and the one-byte marking
+	// (draft-ietf-moq-loc-05 §2.3.2.2).
+	locVideoFrameMarkingBytes = 3
 )
 
 // ProtectionType identifies how a track is encrypted.
@@ -50,7 +55,7 @@ const (
 // cta608CC1Eng is the catalog accessibility descriptor advertised on a video
 // track when in-band CTA-608 captions are enabled for it. It signals a single
 // CEA-608 service, CC1, in English, using the SCTE DASH accessibility scheme
-// (draft-ietf-moq-msf-01 Section 5.2.44). It is shared by both the CMAF and
+// (draft-ietf-moq-msf-02 Section 5.2.44). It is shared by both the CMAF and
 // LOCMAF variants of a captioned rendition; treat it as read-only.
 var cta608CC1Eng = []Accessibility{{Scheme: "urn:scte:dash:cc:cea-608:2015", Value: "CC1=eng"}}
 
@@ -134,6 +139,21 @@ func (a *Asset) GetSubtitleTrackByName(name string) *SubtitleTrack {
 	return nil
 }
 
+// ResolveSubtitleTrack maps a catalog track name to its subtitle track and
+// packaging: "cmaf" for the plain name, "locmaf" for the name with
+// LocmafTrackSuffix. It returns nil if no subtitle track matches.
+func (a *Asset) ResolveSubtitleTrack(name string) (*SubtitleTrack, string) {
+	if st := a.GetSubtitleTrackByName(name); st != nil {
+		return st, "cmaf"
+	}
+	if base, ok := strings.CutSuffix(name, LocmafTrackSuffix); ok {
+		if st := a.GetSubtitleTrackByName(base); st != nil {
+			return st, "locmaf"
+		}
+	}
+	return nil, ""
+}
+
 // SetCC608Generator installs gen as the CTA-608 caption generator on every
 // video content track of the asset. Audio and subtitle tracks are untouched.
 // Passing a nil or disabled generator leaves captioning off (a complete no-op);
@@ -158,28 +178,59 @@ func (t *ContentTrack) CC608Generator() *cc608.Generator {
 // AddSubtitleTracks adds WVTT and STPP subtitle tracks for the given languages.
 // wvttLangs and stppLangs are lists of language codes (e.g., "en", "sv").
 // Track names are formatted as "subs_wvtt_{lang}" and "subs_stpp_{lang}".
+// The tracks send one object per video object (see SubtitleCadence).
 func (a *Asset) AddSubtitleTracks(wvttLangs, stppLangs []string) error {
-	// Create WVTT tracks
-	for _, lang := range wvttLangs {
-		name := fmt.Sprintf("subs_wvtt_%s", lang)
-		track, err := NewSubtitleTrack(name, SubtitleFormatWVTT, lang)
+	if err := a.addSubtitleTracks(SubtitleFormatWVTT, wvttLangs, false); err != nil {
+		return err
+	}
+	return a.addSubtitleTracks(SubtitleFormatSTPP, stppLangs, false)
+}
+
+// AddPaintSubtitleTracks adds the experimental paint-model WVTC and STPC
+// subtitle tracks for the given languages, named "subs_wvtc_{lang}" and
+// "subs_stpc_{lang}". They carry the same cues as the WVTT and STPP tracks,
+// but send a chunk that restates the previous one as an 8-byte no-change box.
+// With stpcBody, a changed STPC chunk after the first of its group carries
+// only the TTML body. The 4CCs are unregistered placeholders, so these tracks
+// are strictly opt-in.
+func (a *Asset) AddPaintSubtitleTracks(wvtcLangs, stpcLangs []string, stpcBody bool) error {
+	if err := a.addSubtitleTracks(SubtitleFormatWVTC, wvtcLangs, false); err != nil {
+		return err
+	}
+	return a.addSubtitleTracks(SubtitleFormatSTPC, stpcLangs, stpcBody)
+}
+
+func (a *Asset) addSubtitleTracks(format SubtitleFormat, langs []string, body bool) error {
+	cadence := a.subtitleCadence()
+	for _, lang := range langs {
+		name := fmt.Sprintf("subs_%s_%s", format, lang)
+		track, err := NewSubtitleTrack(name, format, lang)
 		if err != nil {
-			return fmt.Errorf("failed to create WVTT subtitle track for %s: %w", lang, err)
+			return fmt.Errorf("failed to create %s subtitle track for %s: %w",
+				strings.ToUpper(string(format)), lang, err)
 		}
+		track.Body = body
+		track.Cadence = cadence
 		a.SubtitleTracks = append(a.SubtitleTracks, track)
 	}
-
-	// Create STPP tracks
-	for _, lang := range stppLangs {
-		name := fmt.Sprintf("subs_stpp_%s", lang)
-		track, err := NewSubtitleTrack(name, SubtitleFormatSTPP, lang)
-		if err != nil {
-			return fmt.Errorf("failed to create STPP subtitle track for %s: %w", lang, err)
-		}
-		a.SubtitleTracks = append(a.SubtitleTracks, track)
-	}
-
 	return nil
+}
+
+// subtitleCadence returns the object cadence of the asset's first video track,
+// or the zero cadence (one subtitle object per group) if there is no video.
+func (a *Asset) subtitleCadence() SubtitleCadence {
+	for _, ag := range a.AltGroups {
+		for _, ct := range ag.Tracks {
+			if ct.ContentType == "video" && ct.TimeScale > 0 && ct.SampleDur > 0 {
+				return SubtitleCadence{
+					TimeScale:   ct.TimeScale,
+					SampleDur:   ct.SampleDur,
+					SampleBatch: max(ct.SampleBatch, 1),
+				}
+			}
+		}
+	}
+	return SubtitleCadence{}
 }
 
 // InitContentTrack initializes a ContentTrack from an io.Reader (expects a fragmented MP4).
@@ -676,17 +727,22 @@ func (a *Asset) setLoopDuration() error {
 // to resolve the underlying content track.
 const LocmafTrackSuffix = "_locmaf"
 
+// LocmafPackagingMetadata is the packagingMetadata of every "locmaf" track
+// in the catalog: the version key carries the LOCMAF packaging version that
+// the locmaf module implements (draft-einarsson-moq-locmaf-02).
+const LocmafPackagingMetadata = "version=" + locmaf.Version
+
 // GenCMAFCatalogEntry generates a unified MSF/CMSF catalog entry for this asset,
 // populating all available fields.
-// Conforms to draft-ietf-moq-msf-01 and draft-ietf-moq-cmsf-00, except for the
+// Conforms to draft-ietf-moq-msf-02 and draft-ietf-moq-cmsf-00, except for the
 // extra contentProtection field.
 //
 // Each media rendition is published in BOTH packagings: a CMAF track named
 // <name> and a LOCMAF track named <name>_locmaf, as alternates in the
 // same altGroup. Because LOCMAF init data is the raw CMAF init segment,
 // both tracks reference a single shared entry in the catalog InitDataList via
-// initRef (draft-ietf-moq-msf-01 Section 5.1.7 / 5.2.13). Subtitle tracks are
-// CMAF only.
+// initRef (draft-ietf-moq-msf-02 Section 5.1.7 / 5.2.14). Subtitle tracks
+// are published in both packagings too.
 //
 // The namespace parameter sets the Track.Namespace field in each catalog track entry.
 // The prot parameter selects which tracks to include: ProtectionNone for clear tracks,
@@ -823,43 +879,46 @@ func (a *Asset) GenCMAFCatalogEntry(namespace string, prot ProtectionType,
 			locmafTrack := base
 			locmafTrack.Name = ct.Name + LocmafTrackSuffix
 			locmafTrack.Packaging = "locmaf"
-			locmafTrack.LocmafVersion = locmaf.Version
+			locmafTrack.PackagingMetadata = LocmafPackagingMetadata
 			locmafTrack.Bitrate = &locmafBitrate
 
 			tracks = append(tracks, cmafTrack, locmafTrack)
 		}
 	}
 
-	// Add subtitle tracks to catalog (CMAF only).
-	// Group by format: WVTT tracks in one altGroup, STPP in another
-	wvttAltGroup := len(a.AltGroups) + 1
-	stppAltGroup := len(a.AltGroups) + 2
+	// Add subtitle tracks to catalog, each as a CMAF and a LOCMAF variant
+	// sharing one initRef like the media tracks. Each format gets its own
+	// altGroup, holding its languages and both packagings.
+	subsAltGroups := map[SubtitleFormat]int{
+		SubtitleFormatWVTT: len(a.AltGroups) + 1,
+		SubtitleFormatSTPP: len(a.AltGroups) + 2,
+		SubtitleFormatWVTC: len(a.AltGroups) + 3,
+		SubtitleFormatSTPC: len(a.AltGroups) + 4,
+	}
 
 	for _, st := range a.SubtitleTracks {
-		initRef := ""
-		if st.SpecData != nil {
-			data, err := st.SpecData.GenCMAFInitData()
-			if err != nil {
-				return nil, fmt.Errorf("could not generate init data for subtitle track %s: %w", st.Name, err)
-			}
-			initRef = "init-" + st.Name
-			initDataList = append(initDataList, InitData{
-				ID:   initRef,
-				Type: "inline",
-				Data: base64.StdEncoding.EncodeToString(data),
-			})
+		data, err := st.SpecData.GenCMAFInitData()
+		if err != nil {
+			return nil, fmt.Errorf("could not generate init data for subtitle track %s: %w", st.Name, err)
+		}
+		initRef := "init-" + st.Name
+		initDataList = append(initDataList, InitData{
+			ID:   initRef,
+			Type: "inline",
+			Data: base64.StdEncoding.EncodeToString(data),
+		})
+		cmafBitrate, err := calcSubtitleBitrate(st, "cmaf")
+		if err != nil {
+			return nil, err
+		}
+		locmafBitrate, err := calcSubtitleBitrate(st, "locmaf")
+		if err != nil {
+			return nil, err
 		}
 
-		// Determine altGroup based on format
-		altGroup := wvttAltGroup
-		if st.Format == SubtitleFormatSTPP {
-			altGroup = stppAltGroup
-		}
-
-		track := Track{
-			Name:        st.Name,
+		altGroup := subsAltGroups[st.Format]
+		base := Track{
 			Namespace:   namespace,
-			Packaging:   "cmaf",
 			IsLive:      true,
 			Role:        "subtitle",
 			RenderGroup: &renderGroup,
@@ -869,11 +928,23 @@ func (a *Asset) GenCMAFCatalogEntry(namespace string, prot ProtectionType,
 			Timescale:   Ptr(int(st.TimeScale)),
 			Language:    st.Language,
 		}
-		tracks = append(tracks, track)
+
+		cmafTrack := base
+		cmafTrack.Name = st.Name
+		cmafTrack.Packaging = "cmaf"
+		cmafTrack.Bitrate = &cmafBitrate
+
+		locmafTrack := base
+		locmafTrack.Name = st.Name + LocmafTrackSuffix
+		locmafTrack.Packaging = "locmaf"
+		locmafTrack.PackagingMetadata = LocmafPackagingMetadata
+		locmafTrack.Bitrate = &locmafBitrate
+
+		tracks = append(tracks, cmafTrack, locmafTrack)
 	}
 
 	cat := &Catalog{
-		Version:      "draft-01",
+		Version:      MSFVersion,
 		GeneratedAt:  &generatedAtMS,
 		Tracks:       tracks,
 		InitDataList: initDataList,
@@ -892,12 +963,12 @@ func (a *Asset) GenCMAFCatalogEntry(namespace string, prot ProtectionType,
 }
 
 // GenLOCCatalogEntry generates an MSF catalog with LOC packaging for this asset.
-// Conforms to draft-ietf-moq-msf-01 with packaging="loc" per draft-ietf-moq-loc-03.
+// Conforms to draft-ietf-moq-msf-02 with packaging="loc" per draft-ietf-moq-loc-05.
 //
 // Only AVC/HEVC/AV1 video and AAC/Opus audio tracks with ProtectionNone are
 // included. No initData is set (LOC sends video config in-band with keyframes).
 // AVC tracks use "avc3" and HEVC tracks use "hev1" codec prefixes since
-// parameter sets travel in the payload (draft-ietf-moq-loc-03 §2.1.1). AV1 keeps
+// parameter sets travel in the payload (draft-ietf-moq-loc-05 §2.1.1). AV1 keeps
 // its "av01" codec string: it has no distinct in-band sample entry and the
 // sequence header OBU rides in the keyframe temporal units.
 func (a *Asset) GenLOCCatalogEntry(generatedAtMS int64) (*Catalog, error) {
@@ -941,10 +1012,6 @@ func (a *Asset) GenLOCCatalogEntry(generatedAtMS int64) (*Catalog, error) {
 			}
 			if _, ok := ct.SpecData.(*HEVCData); ok {
 				codec = "hev1" + codec[4:] // Replace "hvc1" prefix with "hev1"
-			}
-			// MSF examples use lowercase "opus"
-			if _, ok := ct.SpecData.(*OpusData); ok {
-				codec = "opus"
 			}
 
 			track := Track{
@@ -1017,7 +1084,7 @@ func (a *Asset) GenLOCCatalogEntry(generatedAtMS int64) (*Catalog, error) {
 	}
 
 	cat := &Catalog{
-		Version:     "draft-01",
+		Version:     MSFVersion,
 		GeneratedAt: &generatedAtMS,
 		Tracks:      tracks,
 	}
@@ -1043,7 +1110,7 @@ func calcCmafBitrate(ct *ContentTrack) (int, error) {
 	if batch == 0 || ct.SampleDur == 0 || ct.TimeScale == 0 {
 		return int(ct.SampleBitrate), nil
 	}
-	chunk, err := ct.GenCMAFChunk(0, 0, uint64(batch), nil)
+	chunk, err := ct.GenCMAFChunk(0, 0, uint64(batch), nil, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("measure CMAF chunk for %s: %w", ct.Name, err)
 	}
@@ -1061,7 +1128,14 @@ func calcCmafBitrate(ct *ContentTrack) (int, error) {
 // (using adjacent samples from the start of the loop) and amortises the
 // per-group full moof over a 1-second group of subsequent delta moofs. The
 // full moof happens once per MoQ group; deltas happen every other object.
+//
+// Both chunks carry the same mfhd sequence number, as the chunks of a MoQ
+// group do: mlmpub numbers each chunk with its group number, which only the
+// full header carries.
 func calcLocmafBitrate(ct *ContentTrack) (int, error) {
+	// A group number of today's magnitude (wall-clock seconds since the
+	// epoch), whose vi64 is 5 bytes long like that of a live group.
+	const refGroupNr = 1 << 30
 	batch := ct.SampleBatch
 	if batch <= 0 {
 		batch = 1
@@ -1073,11 +1147,11 @@ func calcLocmafBitrate(ct *ContentTrack) (int, error) {
 		return int(ct.SampleBitrate), nil
 	}
 	state := locmaf.NewState()
-	fullChunk, err := ct.GenLocmafChunk(0, 0, uint64(batch), state, nil)
+	fullChunk, err := ct.GenLocmafChunk(refGroupNr, 0, uint64(batch), state, nil, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("measure LOCMAF full chunk for %s: %w", ct.Name, err)
 	}
-	deltaChunk, err := ct.GenLocmafChunk(1, uint64(batch), 2*uint64(batch), state, nil)
+	deltaChunk, err := ct.GenLocmafChunk(refGroupNr, uint64(batch), 2*uint64(batch), state, nil, nil, nil)
 	if err != nil {
 		return 0, fmt.Errorf("measure LOCMAF delta chunk for %s: %w", ct.Name, err)
 	}
@@ -1113,7 +1187,11 @@ func calcLOCBitrate(ct *ContentTrack) int {
 	}
 	// Each LOC sample becomes one MoQ object.
 	objectRate := float64(ct.TimeScale) / float64(ct.SampleDur)
-	extraBytesPerSec := float64(locObjectOverheadBytes) * objectRate
+	overhead := locObjectOverheadBytes
+	if ct.ContentType == "video" {
+		overhead += locVideoFrameMarkingBytes
+	}
+	extraBytesPerSec := float64(overhead) * objectRate
 	// Video tracks prepend parameter sets to every IRAP frame.
 	if ct.GopLength > 0 {
 		var psBytes int
@@ -1160,28 +1238,21 @@ type ccSplice struct {
 // [nr*d.sampleDur, (nr+1)*d.sampleDur].
 // This is calculated based on wrap-around given the loopDuration
 // of the asset. cc is the optional per-group caption schedule (nil = no captions).
-func (t *ContentTrack) GenCMAFChunk(chunkNr uint32, startNr, endNr uint64, cc *ccSplice) ([]byte, error) {
-	f, err := t.createFragment(chunkNr, startNr, endNr, cc)
+// enc is the encryptor of the chunk's MoQ group for a protected track (nil =
+// encrypt the chunk on its own, see encryptFragment).
+// frag, when not nil, is reset and reused to build the chunk (see createFragment).
+func (t *ContentTrack) GenCMAFChunk(chunkNr uint32, startNr, endNr uint64, cc *ccSplice,
+	enc *mp4.FragmentEncryptor, frag *mp4.Fragment) ([]byte, error) {
+	f, err := t.createFragment(frag, chunkNr, startNr, endNr, cc)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create fragment: %w", err)
 	}
-	size := f.Size()
-	sw := bits.NewFixedSliceWriter(int(size))
-	err = f.EncodeSW(sw)
-	if err != nil {
+	if err := t.encryptFragment(f, enc); err != nil {
 		return nil, err
 	}
-
-	if len(t.contentProtectionRefIDs) > 0 {
-		encrypted, err := t.encryptFragment(sw.Bytes())
-		if err != nil {
-			return nil, err
-		}
-		sw = bits.NewFixedSliceWriter(int(encrypted.Size()))
-		err = encrypted.EncodeSW(sw)
-		if err != nil {
-			return nil, fmt.Errorf("unable to encode encrypted fragment: %w", err)
-		}
+	sw := bits.NewFixedSliceWriter(int(f.Size()))
+	if err := f.EncodeSW(sw); err != nil {
+		return nil, err
 	}
 	return sw.Bytes(), nil
 }
@@ -1190,31 +1261,22 @@ func (t *ContentTrack) GenCMAFChunk(chunkNr uint32, startNr, endNr uint64, cc *c
 // followed by the raw mdat payload) for endNr-startNr samples, using
 // `state` as the in-group reference: an empty state yields a full
 // header, subsequent calls with the same state yield delta headers.
+// cc, enc and frag are as for GenCMAFChunk.
 func (t *ContentTrack) GenLocmafChunk(chunkNr uint32, startNr, endNr uint64,
-	state *locmaf.State, cc *ccSplice) ([]byte, error) {
+	state *locmaf.State, cc *ccSplice, enc *mp4.FragmentEncryptor, frag *mp4.Fragment) ([]byte, error) {
 	if state == nil {
 		return nil, fmt.Errorf("locmaf state is nil")
 	}
 
-	f, err := t.createFragment(chunkNr, startNr, endNr, cc)
+	f, err := t.createFragment(frag, chunkNr, startNr, endNr, cc)
 	if err != nil {
 		return nil, fmt.Errorf("unable to create fragment: %w", err)
 	}
-
-	size := f.Size()
-	sw := bits.NewFixedSliceWriter(int(size))
-	if err := f.EncodeSW(sw); err != nil {
+	if err := t.encryptFragment(f, enc); err != nil {
 		return nil, err
 	}
 
-	if len(t.contentProtectionRefIDs) > 0 {
-		f, err = t.encryptFragment(sw.Bytes())
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	obj, err := locmaf.EncodeCanonical(nil, f.Moof, f.Mdat.Data, state, t.SpecData.GetInit().Moov)
+	obj, err := locmaf.EncodeCanonical(nil, f.Moof, f.Mdat.Payload(), state, t.SpecData.GetInit().Moov)
 	if err != nil {
 		return nil, fmt.Errorf("unable to encode LOCMAF object: %w", err)
 	}
@@ -1229,11 +1291,25 @@ func (t *ContentTrack) GenLocmafChunk(chunkNr uint32, startNr, endNr uint64,
 // in the callers — so the captions ride inside the encrypted payload. A nil cc
 // (or one whose schedule does not cover the frame) leaves the sample data
 // untouched, i.e. a complete no-op.
-func (t *ContentTrack) createFragment(chunkNr uint32, startNr, endNr uint64, cc *ccSplice) (*mp4.Fragment, error) {
-	f, err := mp4.CreateFragment(chunkNr, trackID)
-	if err != nil {
+//
+// A nil f creates a new fragment. Otherwise f, made by mp4.CreateFragment for
+// trackID, is reset and returned, reusing its boxes, its encryption boxes and
+// the buffer a protected track's sample data are copied into, so making chunk
+// after chunk in one fragment allocates it once. Nothing taken from f for the
+// previous chunk may be in use: the callers encode each chunk into bytes of
+// its own before making the next.
+func (t *ContentTrack) createFragment(f *mp4.Fragment, chunkNr uint32, startNr, endNr uint64,
+	cc *ccSplice) (*mp4.Fragment, error) {
+	if f == nil {
+		var err error
+		if f, err = mp4.CreateFragment(chunkNr, trackID); err != nil {
+			return nil, err
+		}
+	} else if err := f.Reset(chunkNr); err != nil {
 		return nil, err
 	}
+	var buf [4]mp4.FullSample // room for the usual batch sizes without allocating
+	samples := buf[:0]
 	for sampleNr := startNr; sampleNr < endNr; sampleNr++ {
 		startTime, origNr := t.CalcSample(uint64(sampleNr))
 		orig := t.Samples[origNr]
@@ -1255,7 +1331,7 @@ func (t *ContentTrack) createFragment(chunkNr uint32, startNr, endNr uint64, cc 
 		// it preserves the correct per-sample dur on the wire — using
 		// t.SampleDur would over-claim the duration of the short sample and
 		// confuse strict audio renderers (Safari).
-		fs := mp4.FullSample{
+		samples = append(samples, mp4.FullSample{
 			Sample: mp4.Sample{
 				Flags: orig.Flags,
 				Dur:   orig.Dur,
@@ -1263,17 +1339,38 @@ func (t *ContentTrack) createFragment(chunkNr uint32, startNr, endNr uint64, cc 
 			},
 			DecodeTime: startTime,
 			Data:       data,
-		}
-		f.AddFullSample(fs)
+		})
 	}
-	// OptimizeTrun promotes constant per-sample fields (duration, flags) into
-	// tfhd defaults so the trun only carries what actually varies. For audio
-	// (constant duration, all sync) this drops per-sample overhead from 16 B
-	// to 4 B; for video (1 sample per chunk in the default config) the saving
-	// is on the trun box header.
-	f.EncOptimize = mp4.OptimizeTrun
+	if t.isProtected() {
+		// Encryption works in place, so a protected track copies the sample
+		// data into the fragment. t.Samples is shared by every track and
+		// subscription made from the same file, and must stay in the clear.
+		// The mdat allocates the copy itself, rather than being given a
+		// buffer, so that Reset keeps it for the next chunk.
+		for i := range samples {
+			f.AddFullSample(samples[i])
+		}
+	} else {
+		// The fragment references the sample data, which are copied only
+		// when the chunk is encoded.
+		f.AddFullSamples(samples)
+	}
+	// OptimizeTfhdTrun promotes constant per-sample fields (duration, flags)
+	// into tfhd defaults so the trun only carries what actually varies. For
+	// audio (constant duration, all sync) this drops per-sample overhead from
+	// 16 B to 4 B; for video (1 sample per chunk in the default config) the
+	// saving is on the trun box header. It must run before encryption, which
+	// sets the saio offset from the sizes of the boxes before senc.
+	if err := f.Moof.Traf.OptimizeTfhdTrun(); err != nil {
+		return nil, err
+	}
 	f.SetTrunDataOffsets()
 	return f, nil
+}
+
+// isProtected reports whether the track is encrypted.
+func (t *ContentTrack) isProtected() bool {
+	return len(t.contentProtectionRefIDs) > 0
 }
 
 // CalcSample calculates the start time and original sample number for a given output sample number.
@@ -1360,43 +1457,55 @@ func (a *Asset) SetContentStart(nowMS uint64, offsetMS uint64) {
 	}
 }
 
-// encryptFragment encrypts an encoded fragment and returns the decoded fragment.
-// mp4.EncryptFragment returns the next IV to use; we store it on the track so consecutive
-// fragments chain without IV reuse (cenc) or carry the constant IV forward (cbcs).
-func (t *ContentTrack) encryptFragment(fragmentBytes []byte) (*mp4.Fragment, error) {
-	bytesReader := bytes.NewReader(fragmentBytes)
-	var pos uint64 = 0
-	moofBox, err := mp4.DecodeBox(pos, bytesReader)
-	if err != nil {
-		return nil, fmt.Errorf("unable to decode moof: %w", err)
+// newEncryptor returns the encryptor of one decode sequence of a protected
+// track, such as a MoQ group, which starts at a random-access point. It
+// continues the IV chain of the track, and returns nil for a clear track. The
+// fragments of the sequence must be encrypted with it in decode order, and
+// endEncryption called after the last one.
+func (t *ContentTrack) newEncryptor() (*mp4.FragmentEncryptor, error) {
+	if !t.isProtected() {
+		return nil, nil
 	}
-	moof, ok := moofBox.(*mp4.MoofBox)
-	if !ok {
-		return nil, fmt.Errorf("expected moof box, got %T", moofBox)
-	}
-	pos += moof.Size()
-	mdatBox, err := mp4.DecodeBox(pos, bytesReader)
-	if err != nil {
-		return nil, fmt.Errorf("unable to decode mdat: %w", err)
-	}
-	mdat, ok := mdatBox.(*mp4.MdatBox)
-	if !ok {
-		return nil, fmt.Errorf("expected mdat box, got %T", mdatBox)
-	}
-
-	decodedFrag := mp4.NewFragment()
-	decodedFrag.AddChild(moof)
-	decodedFrag.AddChild(mdat)
-
 	if t.currentIV == nil {
 		t.currentIV = append([]byte(nil), t.cenc.iv...)
 	}
-	nextIV, err := mp4.EncryptFragment(decodedFrag, t.cenc.key, t.currentIV, t.ipd)
+	enc, err := t.ipd.NewFragmentEncryptor(t.cenc.key, t.currentIV)
 	if err != nil {
-		return nil, fmt.Errorf("unable to encrypt fragment: %w", err)
+		return nil, fmt.Errorf("unable to create encryptor: %w", err)
 	}
-	t.currentIV = nextIV
-	return decodedFrag, nil
+	return enc, nil
+}
+
+// endEncryption stores the next IV of enc on the track, so that the next
+// sequence chains without IV reuse (cenc) or carries the constant IV forward
+// (cbcs).
+func (t *ContentTrack) endEncryption(enc *mp4.FragmentEncryptor) {
+	if enc != nil {
+		t.currentIV = enc.IV()
+	}
+}
+
+// encryptFragment encrypts a fragment from createFragment in place with enc,
+// if the track is protected. A nil enc encrypts the fragment as a sequence of
+// its own, as for a chunk made outside a MoQ group.
+func (t *ContentTrack) encryptFragment(f *mp4.Fragment, enc *mp4.FragmentEncryptor) error {
+	if !t.isProtected() {
+		return nil
+	}
+	own := enc == nil
+	if own {
+		var err error
+		if enc, err = t.newEncryptor(); err != nil {
+			return err
+		}
+	}
+	if err := enc.EncryptFragment(f); err != nil {
+		return fmt.Errorf("unable to encrypt fragment: %w", err)
+	}
+	if own {
+		t.endEncryption(enc)
+	}
+	return nil
 }
 
 // DecryptInit decrypts an encoded init segment
@@ -1488,7 +1597,7 @@ func audioCodecRank(codec string) int {
 	switch {
 	case strings.HasPrefix(codec, "mp4a"):
 		return 0
-	case strings.HasPrefix(codec, "Opus"), strings.HasPrefix(codec, "opus"):
+	case strings.HasPrefix(codec, "opus"):
 		return 1
 	case strings.HasPrefix(codec, "ac-3"), strings.HasPrefix(codec, "ec-3"):
 		return 2

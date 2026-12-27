@@ -20,8 +20,11 @@ The input media is 10s of video and audio which is then disassembled
 into frames. One or more frames are then combined into a MoQ object as a CMAF chunk.
 How many frames are combined is configurable via the `-audiobatch` and `-videobatch` options.
 
-Subtitles are generated on the fly and delivered as 1s groups with 1 object per group.
-That object is published at the start of each second in order to not increase the latency.
+Subtitles are generated on the fly and delivered as 1s groups with one object
+per video object, so at the video frame rate (25 fps for the test content). Each
+object is a CMAF chunk covering the same interval as the video object, published
+when that interval ends, so text reaches the player with the latency of the
+picture it belongs to.
 
 ### Wall-clock alignment
 
@@ -42,15 +45,19 @@ CMSF catalog additionally offers a LOCMAF (Low Overhead CMAF) variant of every
 track. See the [Namespaces](#namespaces) section below for details.
 
 This project uses [moqtransport][moqtransport] for the MoQ transport layer and
-speaks [MOQT draft-18][moqt] (`moqt-18`) only. Drafts 14 and 16 are gone:
-draft-17 changed the variable-length integer encoding, moved SETUP onto a pair
-of unidirectional streams and gave every request its own bidirectional stream,
-so nothing of the older wire format survives.
+speaks [MOQT][moqt] draft-22 (`moqt-22`) and draft-18 (`moqt-18`), the two
+drafts the interop events target. Drafts 14 and 16 are gone: draft-17 changed
+the variable-length integer encoding, moved SETUP onto a pair of unidirectional
+streams and gave every request its own bidirectional stream, so nothing of the
+older wire format survives.
 
 From draft-17 the negotiated protocol identifier *is* the version negotiation —
 SETUP carries no version field — for both native QUIC (TLS ALPN) and
-WebTransport (subprotocol). A peer that offers no identifier mlmpub speaks
-cannot be spoken to at all, rather than falling back.
+WebTransport (subprotocol). mlmpub and mlmrel accept either draft, and mlmsub
+and mlmtest offer both, draft-22 first, unless `-draft` (or `DRAFT` for
+mlmtest, which also takes the interop runner's `draft-22` spelling) names one.
+A peer that offers no identifier they speak cannot be spoken to at all, rather
+than falling back.
 
 ## Namespaces
 
@@ -64,7 +71,7 @@ convention.
 | `mlm/cmsf/clear` | CMSF (CMAF chunks) | Always | *(none)* | Unencrypted tracks |
 | `mlm/cmsf/drm-{scheme}` | CMSF (CMAF chunks) | `-drmpath` set | `_drm` | Commercial DRM (Widevine/PlayReady/FairPlay via CPIX) |
 | `mlm/cmsf/eccp-{scheme}` | CMSF (CMAF chunks) | `-kid`/`-iv` set | `_eccp` | ClearKey/ECCP (explicit key over HTTP) |
-| `mlm/msf/clear` | LOC ([draft-mzanaty-moq-loc][LOC]) | Always | *(none)* | AVC video + AAC/Opus audio, clear only. AV1 SVC: one track per layer, see [below](#av1-spatial-svc) |
+| `mlm/msf/clear` | LOC ([draft-ietf-moq-loc][LOC]) | Always | *(none)* | AVC/HEVC/AV1 video + AAC/Opus audio, clear only. AV1 SVC: one track per layer, see [below](#av1-spatial-svc) |
 | `mlm/moq-mi/clear` | moq-mi ([draft-cenzano-moq-media-interop][moq-mi]) | When asset has AVC + AAC-LC/Opus | *(none)* | Catalogless, fixed track names `video0` / `audio0` |
 | `moq-test/interop` | — | Always | — | The [moq-interop-runner][interop-runner] test namespace. Never carries the publisher prefix: the runner addresses it as this exact tuple |
 
@@ -117,14 +124,21 @@ Both DRM and ECCP can be active simultaneously — they use independent encrypti
 and produce separate sets of protected tracks.
 
 Subtitle tracks are only included in the CMSF namespaces; LOC and moq-mi carry
-video and audio only.
+video and audio only. Like the media tracks, each subtitle track is listed as a
+CMAF track and a LOCMAF track `<name>_locmaf`.
 
 ### LOC (`mlm/msf/clear`)
 
 The LOC namespace uses MSF with `packaging=loc` per
-[draft-ietf-moq-msf-00][MSF] and [draft-mzanaty-moq-loc][LOC]. Objects carry
+[draft-ietf-moq-msf-02][MSF] and [draft-ietf-moq-loc][LOC]. Objects carry
 raw codec bitstream — AVC as length-prefixed NALUs and AAC as raw frames —
 without any container framing.
+
+Every Object carries the LOC Timestamp property (0x10) in microseconds since
+the Unix epoch. Every video Object also carries the Video Frame Marking
+property (0x09), the one-byte frame marking of [RFC 9626][RFC9626] Section 3.2:
+`0xE0` on a key frame and `0xC0` on any other frame. A receiver can thus find
+the key frames without parsing the bitstream.
 
 On the subscriber side, `mlmsub` reframes LOC video (length-prefixed NALUs
 → AnnexB) and LOC audio (raw AAC → ADTS) so the output can be piped directly
@@ -157,13 +171,15 @@ LOCMAF variant is offered for the encrypted `mlm/cmsf/drm-{scheme}` and
 
 The codec is **not** implemented in this repository. Encode/decode comes from
 the reusable Go module
-[github.com/Eyevinn/locmaf](https://github.com/Eyevinn/locmaf), and the catalog
-advertises `locmafVersion` from `locmaf.Version` (currently **0.3**). `mlmpub`
-encodes each chunk with `locmaf.EncodeCanonical`; `mlmsub` expands received
-Objects back to CMAF with `locmaf.Decode` + `locmaf.ReconstructCanonical` and
-rejects tracks whose `locmafVersion` it does not implement. One packaging
-version is supported at a time — v0.2 remains reachable at the `locmaf-v0.2`
-tag.
+[github.com/Eyevinn/locmaf](https://github.com/Eyevinn/locmaf), and each
+`locmaf` track advertises the packaging version from `locmaf.Version`
+(currently **0.4**) as the `version` key of its `packagingMetadata`
+(`"packagingMetadata": "version=0.4"`). `mlmpub` encodes each chunk with
+`locmaf.EncodeCanonical`; `mlmsub` expands received Objects back to CMAF with
+`locmaf.Decode` + `locmaf.ReconstructCanonical` and skips `locmaf` tracks of
+any other version, including 0.3 tracks, which signal their version in the
+older `locmafVersion` field. One packaging version is supported at a time —
+v0.2 remains reachable at the `locmaf-v0.2` tag.
 
 The normative wire format is specified by the IETF draft
 [draft-einarsson-moq-locmaf](https://datatracker.ietf.org/doc/draft-einarsson-moq-locmaf/);
@@ -179,12 +195,21 @@ For CMSF and LOC namespaces the client retrieves the catalog track first, then
 subscribes to the media tracks listed in that catalog. For moq-mi there is no
 catalog, so the client subscribes directly to the fixed track names.
 
-By default the catalog is retrieved with a SUBSCRIBE (Filter Type = Largest
-Object) plus a relative joining FETCH at offset 0, per
-[draft-ietf-moq-msf-01][msf-01] §5, so the client gets the latest catalog group
-aligned to the live edge in a single round-trip. The `mlmsub -catalog-mode` flag
-selects the strategy: `joining` (default), `subscribe` (legacy plain SUBSCRIBE),
-or `fetch` (legacy standalone FETCH).
+By default the client joins the catalog track at its current group, per
+[draft-ietf-moq-msf-02][MSF] §5, so it gets the latest catalog group aligned
+to the live edge in a single round-trip. On draft-22 that is a SUBSCRIBE that
+starts at the Next Object and carries a fill of the current group; on draft-18,
+which has no fills, a SUBSCRIBE plus a relative joining FETCH at offset 0. The
+`mlmsub -catalog-mode` flag selects the strategy: `joining` (default),
+`subscribe` (legacy plain SUBSCRIBE), or `fetch` (legacy standalone FETCH).
+
+The client reads catalogs of MSF `draft-02` and `draft-01` (also written `"1"`)
+and refuses any other version. It applies a delta update to the catalog of its
+group, and ignores catalog objects of a group older than the catalog in effect.
+A track that declares a `namespace` is subscribed to under it rather than the
+catalog's. A LOC track may carry each object in a subgroup of its own
+(draft-02's `object` stream mapping), so the client puts LOC objects back in
+order, and gives up on a missing one once 32 later objects wait.
 
 The bundled `mlmsub` client connects to a single namespace (default:
 `mlm/cmsf/clear`, configurable via `-namespace`, whose `/` separates the fields
@@ -214,7 +239,43 @@ You can configure multiple languages:
 ./mlmpub -subswvtt "" -subsstpp ""
 ```
 
-Subtitle track names follow the pattern `subs_wvtt_{lang}` and `subs_stpp_{lang}`.
+Subtitle track names follow the pattern `subs_wvtt_{lang}` and `subs_stpp_{lang}`,
+each with a LOCMAF variant `subs_wvtt_{lang}_locmaf` and `subs_stpp_{lang}_locmaf`.
+
+A subtitle object covers one video object, 40 ms at 25 fps, and a cue lasts
+900 ms of every second. A cue keeps its true `begin` in every chunk and is given
+its `end` only in the chunk where it ends, so an unchanged cue is restated byte
+for byte, and the restatement is marked redundant (`sample_has_redundancy`).
+WVTT cues carry a `vsid` box with the UTC second they announce as source ID.
+
+### Paint-model subtitles (experimental)
+
+`-subsstpc` and `-subswvtc` add the paint-model variants of STPP and WVTT from
+[Eyevinn/paint-model-subtitles](https://github.com/Eyevinn/paint-model-subtitles),
+with the same cues:
+
+```shell
+./mlmpub -subsstpc en -subswvtc sv
+```
+
+The first chunk of each group is complete. A later chunk that restates the
+previous one is an 8-byte no-change box instead (`ttmn` for STPC, `vttn` for
+WVTC), and a changed STPC chunk carries only the TTML `<body>` in a `ttmb` box,
+which the receiver splices into the head of the group's first document.
+`-subsstpcbody=false` sends full documents instead. The tracks are
+`subs_stpc_{lang}` (codec `stpc`) and `subs_wvtc_{lang}` (codec `wvtc`), each
+also as `_locmaf`, and are off by default: the 4CCs `stpc`, `wvtc`, `ttmn`,
+`ttmb` and `vttn` are placeholders that are not registered with MP4RA.
+
+Wire bitrate per track, as measured on the generated groups and advertised in
+the catalog (25 fps test content):
+
+| Track | CMAF | LOCMAF |
+|---|---|---|
+| `stpp` | 317 kbit/s | 296 kbit/s |
+| `stpc` | 38 kbit/s | 17 kbit/s |
+| `wvtt` | 35 kbit/s | 14 kbit/s |
+| `wvtc` | 25 kbit/s | 4.5 kbit/s |
 
 To receive subtitles with the mlmsub subscriber:
 
@@ -225,6 +286,8 @@ To receive subtitles with the mlmsub subscriber:
 # Subscribe to a specific language
 ./mlmsub -subsout subs_sv.mp4 -subsname subs_wvtt_sv
 ```
+
+mlmsub expands a `_locmaf` subtitle track back to CMAF before writing it.
 
 ## In-band CTA-608 Captions
 
@@ -371,6 +434,12 @@ There are more options to change the loglevel, choose track etc.
 
 The subscriber will connect to the publisher and start receiving
 video and audio frames if some tracks are selected.
+
+`-addr` picks the transport from its scheme: `moqt://host[:port][/path]`, or a
+bare `host[:port]`, connects over native QUIC, and `https://host[:port]/path`
+over WebTransport (mlmpub serves it at `/moq`). Over native QUIC the URL's path
+and authority are sent in SETUP, so a relay that routes on the path can be
+reached directly, e.g. `-addr moqt://cdn.moq.dev/anon`.
 
 ### Use with Eyevinn's browser player
 
@@ -531,6 +600,20 @@ Example QUIC config:
 }
 ```
 
+### Stream priorities
+
+mlmpub gives each kind of track its own publisher priority, lower first: the
+catalog 0, audio and subtitles 64, and video 128. Over raw QUIC, moqtransport
+hands these to quic-go (v0.62.0 and later) as RFC 9218 urgencies below those
+of the control and request streams, so when the link is short the catalog goes
+first and audio and subtitles go ahead of video. mlmrel keeps each object's
+priority when it forwards it.
+
+The reduction takes the top two bits of a priority, so priorities 64 apart are
+always scheduled apart and closer ones may not be. Subscriber priority is not
+used. WebTransport sessions, and so browser playback, are not scheduled yet:
+webtransport-go has no stream priority to pass them to.
+
 ## Development
 
 Use plain Go environment, with go 1.25 or later.
@@ -562,9 +645,10 @@ Contact [sales@eyevinn.se](mailto:sales@eyevinn.se) if you are interested.
 Want to know more about Eyevinn and how it is to work here. Contact us at work@eyevinn.se!
 
 [moqt]: https://datatracker.ietf.org/doc/draft-ietf-moq-transport/
-[MSF]: https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-00
+[MSF]: https://datatracker.ietf.org/doc/html/draft-ietf-moq-msf-02
 [CMSF]: https://datatracker.ietf.org/doc/html/draft-ietf-moq-cmsf-00
-[LOC]: https://datatracker.ietf.org/doc/html/draft-mzanaty-moq-loc
+[LOC]: https://datatracker.ietf.org/doc/draft-ietf-moq-loc/
+[RFC9626]: https://www.rfc-editor.org/rfc/rfc9626
 [moq-mi]: https://datatracker.ietf.org/doc/html/draft-cenzano-moq-media-interop
 [moqtransport]: https://github.com/Eyevinn/moqtransport
 [warp-player]: https://github.com/Eyevinn/warp-player

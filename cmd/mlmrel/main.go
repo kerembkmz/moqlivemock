@@ -49,7 +49,10 @@ type options struct {
 	upstream      string
 	maxRendezvous time.Duration
 	cacheGroups   int
+	cacheMiB      int64
+	cacheTotalMiB int64
 	queueLen      int
+	queueMiB      int64
 	linger        time.Duration
 	upstreamTO    time.Duration
 	qlogfile      string
@@ -70,14 +73,20 @@ func parseOptions(fs *flag.FlagSet, args []string) (*options, error) {
 	fs.StringVar(&opts.keyFile, "key", "key.pem", "TLS key file")
 	fs.StringVar(&opts.addr, "addr", "0.0.0.0:4443", "listen address")
 	fs.StringVar(&opts.upstream, "upstream", "",
-		"upstream publisher to dial: moqt://host[:port] (QUIC) or https://host[:port][/path] (WebTransport)")
+		"upstream publisher to dial: moqt://host[:port][/path] (QUIC) or https://host[:port][/path] (WebTransport)")
 	fs.DurationVar(&opts.maxRendezvous, "max-rendezvous", 10*time.Second,
 		"longest a SUBSCRIBE asking with RENDEZVOUS_TIMEOUT is held for its publisher to appear; "+
 			"the subscriber's own value applies when shorter")
 	fs.IntVar(&opts.cacheGroups, "cache-groups", 3,
 		"recent groups cached per track, for late joins and cache-served FETCHes")
+	fs.Int64Var(&opts.cacheMiB, "cache-mib", 64,
+		"MiB cached per track at most; a group that will not fit is not cached (0 = no cap)")
+	fs.Int64Var(&opts.cacheTotalMiB, "cache-total-mib", 512,
+		"MiB cached across all tracks at most; a group that will not fit is not cached (0 = no cap)")
 	fs.IntVar(&opts.queueLen, "queue", 256,
 		"per-subscriber object queue length; on overflow the subscriber skips to the next group boundary")
+	fs.Int64Var(&opts.queueMiB, "queue-mib", 16,
+		"MiB queued per subscriber at most; on overflow the subscriber skips to the next group boundary (0 = no cap)")
 	fs.DurationVar(&opts.linger, "linger", 2*time.Second,
 		"how long an upstream subscription survives its last downstream subscriber")
 	fs.DurationVar(&opts.upstreamTO, "upstream-timeout", 5*time.Second,
@@ -129,7 +138,7 @@ func parseLogLevel(level string) slog.Level {
 
 func runWithOptions(opts *options) error {
 	if opts.version {
-		fmt.Printf("%s %s\n", appName, internal.GetVersion())
+		fmt.Printf("%s %s\n", appName, internal.Version())
 		return nil
 	}
 
@@ -180,11 +189,20 @@ func runServer(ctx context.Context, opts *options) error {
 	h.QlogFilter = keep
 	h.MaxRendezvous = opts.maxRendezvous
 	h.CacheGroups = opts.cacheGroups
+	h.CacheBytes = opts.cacheMiB << 20
+	h.TotalCacheBytes = opts.cacheTotalMiB << 20
 	h.QueueLen = opts.queueLen
+	h.QueueBytes = opts.queueMiB << 20
 	h.Linger = opts.linger
 	h.UpstreamTimeout = opts.upstreamTO
 	if opts.upstream != "" {
-		go runUpstream(ctx, h, opts.upstream)
+		upstream, err := internal.ParseRelayURL(opts.upstream)
+		if err != nil {
+			return fmt.Errorf("-upstream: %w", err)
+		}
+		h.UpstreamPath = upstream.Path()
+		h.UpstreamAuthority = upstream.Authority()
+		go runUpstream(ctx, h, upstream)
 	}
 	err = internal.RunMoQServer(ctx, opts.addr, tlsConfig, h)
 	// A signal cancels the context and takes the listener down with it; that

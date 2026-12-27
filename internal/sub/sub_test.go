@@ -16,7 +16,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestDecryptInitUpdatesCatalogTrack decrypts ECCP init data whose ClearKey
+// entry is signaled with the DASH-IF Clear Key system ID, as mlmpub does, and
+// with the Common SystemID of catalogs that follow the earlier CMSF text.
 func TestDecryptInitUpdatesCatalogTrack(t *testing.T) {
+	for _, systemID := range []string{internal.ClearKeySystemID, internal.CommonSystemID} {
+		t.Run(systemID, func(t *testing.T) { testDecryptInit(t, systemID) })
+	}
+}
+
+func testDecryptInit(t *testing.T, systemID string) {
 	const (
 		kidStr = "39112233445566778899aabbccddeeff"
 		keyStr = "40112233445566778899aabbccddeeff"
@@ -49,6 +58,16 @@ func TestDecryptInitUpdatesCatalogTrack(t *testing.T) {
 
 	catalog, err := asset.GenCMAFCatalogEntry("cmsf/eccp-cbcs", internal.ProtectionECCP, 0)
 	require.NoError(t, err)
+	require.Len(t, catalog.ContentProtections, 1)
+	require.Equal(t, internal.ClearKeySystemID, catalog.ContentProtections[0].DRMSystem.SystemID)
+	catalog.ContentProtections[0].DRMSystem.SystemID = systemID
+	// An entry the track does not reference comes first, so the ClearKey
+	// entry must be found by its refID, not by its position.
+	catalog.ContentProtections = append([]internal.ContentProtection{{
+		RefID:     "widevine",
+		Scheme:    "cbcs",
+		DRMSystem: &internal.DRMSystem{SystemID: "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"},
+	}}, catalog.ContentProtections...)
 
 	var encryptedTrack *internal.Track
 	for i := range catalog.Tracks {
@@ -103,7 +122,7 @@ func TestDecompressLocmafObjectRoundTrip(t *testing.T) {
 			require.NotNil(t, track)
 
 			state := locmaf.NewState()
-			compressed, err := track.GenLocmafChunk(0, 0, 1, state, nil)
+			compressed, err := track.GenLocmafChunk(0, 0, 1, state, nil, nil, nil)
 			require.NoError(t, err)
 
 			rxState := locmaf.NewState()
@@ -113,7 +132,7 @@ func TestDecompressLocmafObjectRoundTrip(t *testing.T) {
 
 			gotMoof, gotMdat := decodeFragment(t, got)
 
-			expected, err := track.GenCMAFChunk(0, 0, 1, nil)
+			expected, err := track.GenCMAFChunk(0, 0, 1, nil, nil, nil)
 			require.NoError(t, err)
 			expectedMoof, expectedMdat := decodeFragment(t, expected)
 
@@ -136,6 +155,32 @@ func TestDecompressLocmafObjectRoundTrip(t *testing.T) {
 			require.Equal(t, expectedSizes, gotSizes)
 			require.Equal(t, expectedMdat.Data, gotMdat.Data)
 		})
+	}
+}
+
+// TestDecompressLocmafSequenceNumber checks that the mfhd sequence number
+// mlmpub gives every chunk of a group (the group number) survives LOCMAF,
+// which carries it from packaging version 0.4 on: the full header carries
+// it and the delta headers derive it, and the reconstructed video trun is
+// version 1 in every chunk, which is the canonical form from 0.4 on.
+func TestDecompressLocmafSequenceNumber(t *testing.T) {
+	asset, err := internal.LoadAsset(filepath.Join("..", "..", "assets", "test10s"), 1, 1)
+	require.NoError(t, err)
+	track := asset.GetTrackByName("video_400kbps_avc")
+	require.NotNil(t, track)
+	moov := track.SpecData.GetInit().Moov
+
+	const groupNr = 1_800_000_000
+	state := locmaf.NewState()
+	rxState := locmaf.NewState()
+	for nr := range uint64(4) {
+		obj, err := track.GenLocmafChunk(groupNr, nr, nr+1, state, nil, nil, nil)
+		require.NoError(t, err)
+		got, err := decompressLocmafObject(obj, moov, rxState)
+		require.NoError(t, err)
+		moof, _ := decodeFragment(t, got)
+		require.Equal(t, uint32(groupNr), moof.Mfhd.SequenceNumber, "chunk %d", nr)
+		require.Equal(t, byte(1), moof.Traf.Trun.Version, "chunk %d", nr)
 	}
 }
 
@@ -187,7 +232,7 @@ func TestDecompressLocmafClearKeyRoundTrip(t *testing.T) {
 					require.NoError(t, err)
 
 					state := locmaf.NewState()
-					compressed, err := protectedTrack.GenLocmafChunk(0, 0, 1, state, nil)
+					compressed, err := protectedTrack.GenLocmafChunk(0, 0, 1, state, nil, nil, nil)
 					require.NoError(t, err)
 
 					rxState := locmaf.NewState()
@@ -207,7 +252,7 @@ func TestDecompressLocmafClearKeyRoundTrip(t *testing.T) {
 					got, err = internal.DecryptFragment(got, decryptInfo, key)
 					require.NoError(t, err)
 
-					expected, err := clearTrack.GenCMAFChunk(0, 0, 1, nil)
+					expected, err := clearTrack.GenCMAFChunk(0, 0, 1, nil, nil, nil)
 					require.NoError(t, err)
 					_, expectedMdat := decodeFragment(t, expected)
 					_, decryptedMdat := decodeFragment(t, got)

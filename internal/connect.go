@@ -5,11 +5,15 @@ import (
 	"crypto/tls"
 	"fmt"
 	"log/slog"
+	"time"
 
 	"github.com/Eyevinn/moqtransport"
 	"github.com/Eyevinn/moqtransport/quicmoq"
 	"github.com/quic-go/quic-go"
 )
+
+// clientKeepAlive is how often a dialed session is pinged while idle.
+const clientKeepAlive = 10 * time.Second
 
 // RunMoQClient dials addr over raw QUIC and runs one MoQ session on it,
 // blocking until the session ends or ctx is cancelled.
@@ -45,6 +49,9 @@ func RunMoQClient(ctx context.Context, addr string, tlsConfig *tls.Config, handl
 	conn, err := quic.DialAddr(ctx, addr, clientTLS, &quic.Config{
 		EnableDatagrams:                  true,
 		EnableStreamResetPartialDelivery: true,
+		// Until someone subscribes, a publisher that dialed out sends nothing,
+		// and quic-go closes the connection after 30 s of silence.
+		KeepAlivePeriod: clientKeepAlive,
 	})
 	if err != nil {
 		return fmt.Errorf("dial %s: %w", addr, err)
